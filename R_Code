@@ -37,11 +37,11 @@ library(grid)
 # ------------------------------------------------------------------------------
 # GLOBAL EXECUTION CONFIGURATION
 # ------------------------------------------------------------------------------
-RUN_PART_1A_RECOVERY <- FALSE   # Table 2: Monte Carlo parameter recovery
-RUN_PART_1B_COMP     <- FALSE   # Table 3: Scenario 1 cross-model comparison
-RUN_PART_1C_NEUTRAL  <- FALSE   # Table 4: Model-neutral Gamma-rate DGP 4
-RUN_PART_2_KCL22     <- FALSE   # Tables 5-6, Fig1.eps, Fig2.eps
-RUN_PART_3_MICROBIAL     <- FALSE   # Tables 7-10, Fig3.eps, Fig4.eps (full run)
+RUN_PART_1A_RECOVERY <- TRUE   # Table 2: Monte Carlo parameter recovery
+RUN_PART_1B_COMP     <- TRUE   # Table 3: Scenario 1 cross-model comparison
+RUN_PART_1C_NEUTRAL  <- TRUE   # Table 4: Model-neutral Gamma-rate DGP 4
+RUN_PART_2_KCL22     <- TRUE   # Tables 5-6, Fig1.eps, Fig2.eps
+RUN_PART_3_MICROBIAL     <- TRUE   # Tables 7-10, Fig3.eps, Fig4.eps (full run)
 RUN_PART_3_WEIBULL_PATCH <- TRUE   # Fast (~20 s) Part 3 Weibull-only patch + Fig3.eps
 
 # Publication-grade replication counts (adjust downward for quick smoke tests)
@@ -81,24 +81,24 @@ MODEL_LABELS <- c(
 # 0.1 Gaussian-Rate GTVLM Analytical Functions & Mathematical Properties
 # ------------------------------------------------------------------------------
 
-#' Gaussian intrinsic growth rate r(t)
+# Gaussian intrinsic growth rate r(t)
 gtvlm_rate <- function(t, A, t0, sigma) {
   A * exp(-0.5 * ((t - t0) / sigma)^2)
 }
 
-#' Cumulative growth integral R(t) = int_0^t r(tau) dtau (cancellation-safe form)
+# Cumulative growth integral R(t) = int_0^t r(tau) dtau (cancellation-safe form)
 gtvlm_cum_rate <- function(t, A, t0, sigma) {
   A * sqrt(2 * pi) * sigma * (pnorm((t - t0) / sigma) - pnorm(-t0 / sigma))
 }
 
-#' Overflow-free evaluation of y(t) via Proposition 2 (logit-linearization)
+# Overflow-free evaluation of y(t) via Proposition 2 (logit-linearization)
 gtvlm_gauss <- function(t, K, y0, A, t0, sigma) {
   if (any(c(K, y0, A, sigma) <= 0) || y0 >= K) return(rep(NA_real_, length(t)))
   R_t <- gtvlm_cum_rate(t, A, t0, sigma)
   K * plogis(log(y0 / (K - y0)) + R_t)
 }
 
-#' Closed-form inverse function t(y) for y in [y0, K_eff) (Proposition 4)
+# Closed-form inverse function t(y) for y in [y0, K_eff) (Proposition 4)
 gtvlm_inverse <- function(y, K, y0, A, t0, sigma) {
   R_inf <- A * sqrt(2 * pi) * sigma * pnorm(t0 / sigma)
   K_eff <- K * plogis(log(y0 / (K - y0)) + R_inf)
@@ -109,8 +109,8 @@ gtvlm_inverse <- function(y, K, y0, A, t0, sigma) {
   t0 + sigma * qnorm(prob)
 }
 
-#' Closed-form 2-segment continuous piecewise-linear cumulative integral R_pw(t)
-#' Knots at 0, t_ref / 2, t_ref with rates (r0, r_mid, r_T) (Lindstrom & Friedman 2020)
+# Closed-form 2-segment continuous piecewise-linear cumulative integral R_pw(t)
+# Knots at 0, t_ref / 2, t_ref with rates (r0, r_mid, r_T) (Lindstrom & Friedman 2020)
 pwlinear_cum_rate <- function(t, r0, r_mid, r_T, t_ref) {
   t_m <- 0.5 * t_ref
   s1  <- (r_mid - r0) / t_m
@@ -129,7 +129,7 @@ pwlinear_cum_rate <- function(t, r0, r_mid, r_T, t_ref) {
   out
 }
 
-#' Derive all theoretical quantities (Propositions 1-4, Theorem 1, Corollary 1)
+# Derive all theoretical quantities (Propositions 1-4, Theorem 1, Corollary 1)
 gtvlm_properties <- function(K, y0, A, t0, sigma, T_auc = NULL) {
   K <- unname(K); y0 <- unname(y0); A <- unname(A); t0 <- unname(t0); sigma <- unname(sigma)
   R_inf <- A * sqrt(2 * pi) * sigma * pnorm(t0 / sigma)
@@ -155,7 +155,7 @@ gtvlm_properties <- function(K, y0, A, t0, sigma, T_auc = NULL) {
     }
   }
 
-  # Corrected Proposition 4 existence condition: y0 <= K/2 < K_eff
+  # Proposition 4 existence condition: y0 <= K/2 < K_eff
   t_half_K <- if (y0 <= K / 2 && K_eff > K / 2) {
     if (abs(y0 - K / 2) < 1e-12) 0 else gtvlm_inverse(K / 2, K, y0, A, t0, sigma)
   } else {
@@ -192,7 +192,7 @@ gtvlm_properties <- function(K, y0, A, t0, sigma, T_auc = NULL) {
 # 0.2 Latin Hypercube Sampling, Evaluation Metrics & Tie-Aware Win Counter
 # ------------------------------------------------------------------------------
 
-#' Zero-dependency Latin Hypercube Sampler over box bounds
+# Zero-dependency Latin Hypercube Sampler over box bounds
 lhs_design <- function(n, lower, upper, seed = 42) {
   set.seed(seed)
   d <- length(lower)
@@ -206,7 +206,7 @@ lhs_design <- function(n, lower, upper, seed = 42) {
   mat
 }
 
-#' Fit metrics under standard Gaussian likelihood (k = q + 1) or constant-free convention
+# Fit metrics under standard Gaussian likelihood (k = q + 1) or constant-free convention
 compute_metrics <- function(observed, predicted, n_params,
                             convention = c("standard", "paper")) {
   convention <- match.arg(convention)
@@ -231,7 +231,7 @@ compute_metrics <- function(observed, predicted, n_params,
   data.frame(MSE = mse, RMSE = rmse, R2 = r2, AIC = aic, BIC = bic, AICc = aicc)
 }
 
-#' Tie-aware win counter (logs exact ties instead of silently favoring index 1)
+# Tie-aware win counter (logs exact ties instead of silently favoring index 1)
 count_wins_tie_aware <- function(df, group_col, metric_col, models, tol = 1e-12) {
   groups <- split(df, df[[group_col]])
   wins <- setNames(numeric(length(models)), models)
@@ -248,7 +248,7 @@ count_wins_tie_aware <- function(df, group_col, metric_col, models, tol = 1e-12)
   wins
 }
 
-#' Check whether an optimum sits on a box boundary
+# Check whether an optimum sits on a box boundary
 check_bound_hit <- function(par, lower, upper, rel_tol = 1e-5) {
   span <- pmax(abs(upper - lower), 1e-12)
   near_lo <- (par - lower) <= rel_tol * span
@@ -260,7 +260,7 @@ check_bound_hit <- function(par, lower, upper, rel_tol = 1e-5) {
 # 0.3 Unified Bounded Multi-Start Estimators (Strict Convergence & Equal Bounds)
 # ------------------------------------------------------------------------------
 
-#' Run bounded nlminb multi-start with strict preference for converged starts
+# Run bounded nlminb multi-start with strict preference for converged starts
 run_nlminb_multistart <- function(starts, obj_fn, lower, upper, iter_max = 1000L) {
   best_conv_obj <- Inf; best_conv_fit <- NULL; n_conv <- 0L
   best_any_obj  <- Inf; best_any_fit  <- NULL
@@ -295,7 +295,7 @@ run_nlminb_multistart <- function(starts, obj_fn, lower, upper, iter_max = 1000L
   stop("All multi-start optimization attempts failed.")
 }
 
-#' Fit Gaussian-Rate GTVLM (free or fixed K, identity or log error scale)
+# Fit Gaussian-Rate GTVLM (free or fixed K, identity or log error scale)
 fit_gtvlm_unified <- function(time, response,
                               t_origin = min(time),
                               K_fixed = NULL,
@@ -372,7 +372,7 @@ fit_gtvlm_unified <- function(time, response,
   )
 }
 
-#' Fit Competing Growth Models (Logistic, Gompertz, Richards, LTVLMS, Weibull, Piecewise-Linear)
+# Fit Competing Growth Models (Logistic, Gompertz, Richards, LTVLMS, Weibull, Piecewise-Linear)
 fit_competitor_unified <- function(time, response,
                                    model = c("logistic", "gompertz", "richards",
                                              "ltvlms", "weibull", "pwlinear"),
@@ -515,7 +515,7 @@ CORE_EXPORTS <- c(
 # PART 1: PARALLELIZED MONTE CARLO SIMULATION STUDY (SECTION 3 -> TABLES 2-4)
 # ##############################################################################
 
-#' Part 1A: Parallel Parameter Recovery & Identifiability (Uncensored Gaussian Noise)
+# Part 1A: Parallel Parameter Recovery & Identifiability (Uncensored Gaussian Noise)
 run_mc_recovery <- function(true_par, t_grid, noise_sd, N_MC = N_MC_RECOVERY,
                             n_starts = 25L, seed = 2026) {
   y_true <- gtvlm_gauss(t_grid, true_par["K"], true_par["y0"],
@@ -595,7 +595,7 @@ run_mc_recovery <- function(true_par, t_grid, noise_sd, N_MC = N_MC_RECOVERY,
   )
 }
 
-#' Part 1B: Parallel Scenario 1 Cross-Model Comparison (Uncensored, Leakage-Free)
+# Part 1B: Parallel Scenario 1 Cross-Model Comparison (Uncensored, Leakage-Free)
 run_model_comparison_sim <- function(true_par, t_grid, noise_sd, N_MC = N_MC_COMP,
                                      train_frac = 0.8, n_starts = 25L,
                                      models = get_model_list(), seed = 100) {
@@ -661,7 +661,7 @@ run_model_comparison_sim <- function(true_par, t_grid, noise_sd, N_MC = N_MC_COM
 
 # --- Part 1C: Model-Neutral Misspecification Benchmark (Gamma-Pulse DGP 4) ---
 
-#' Skewed Gamma-shaped intrinsic growth rate r_neu(t) (peaks at t = t0 with value A)
+# Skewed Gamma-shaped intrinsic growth rate r_neu(t) (peaks at t = t0 with value A)
 gtvlm_gamma_rate <- function(t, A, t0, kappa) {
   out <- numeric(length(t))
   pos <- t > 0
@@ -669,19 +669,19 @@ gtvlm_gamma_rate <- function(t, A, t0, kappa) {
   out
 }
 
-#' Exact closed-form cumulative integral R_neu(t) via Gamma CDF (overflow-safe)
+# Exact closed-form cumulative integral R_neu(t) via Gamma CDF (overflow-safe)
 gtvlm_gamma_cum_rate <- function(t, A, t0, kappa) {
   R_inf <- A * t0 * exp(kappa + lgamma(kappa + 1) - (kappa + 1) * log(kappa))
   R_inf * pgamma(pmax(t, 0), shape = kappa + 1, rate = kappa / t0)
 }
 
-#' Exact solution y(t) under the model-neutral Gamma-rate DGP (DGP 4)
+# Exact solution y(t) under the model-neutral Gamma-rate DGP (DGP 4)
 gtvlm_gamma_dgp <- function(t, K, y0, A, t0, kappa) {
   R_t <- gtvlm_gamma_cum_rate(t, A, t0, kappa)
   K * plogis(log(y0 / (K - y0)) + R_t)
 }
 
-#' Run parallelized cross-model comparison under DGP 4 (all models misspecified)
+# Run parallelized cross-model comparison under DGP 4 (all models misspecified)
 run_model_neutral_sim <- function(true_par, t_grid, noise_sd = 1.5, N_MC = N_MC_NEUTRAL,
                                   train_frac = 0.8, n_starts = 25L,
                                   models = get_model_list(), seed = 303) {
@@ -788,7 +788,7 @@ load_kcl22_official <- function(csv_path = "ratrack_repo/ratrack-master/data/kcl
   df[order(df$treatment, df$replicate, df$time_rel), ]
 }
 
-#' Strictly leakage-free evaluation of all models on one KCL-22 treatment group
+# Strictly leakage-free evaluation of all models on one KCL-22 treatment group
 analyze_kcl22_group <- function(df_sub, K_fixed = 3e6, n_starts_full = 35L,
                                 n_starts_cv = 25L, models = get_model_list(),
                                 seed = 42) {
@@ -849,10 +849,10 @@ analyze_kcl22_group <- function(df_sub, K_fixed = 3e6, n_starts_full = 35L,
     )
   })
   names(res) <- models
-  list(table = do.call(rbind, lapply(res, `[[`, "row")), fits = lapply(res, `[[`, "fit"))
+  list(table = do.call(rbind, lapply(res, '[[', "row")), fits = lapply(res, '[[', "fit"))
 }
 
-#' Bootstrap uncertainty for KCL-22: supports i.i.d. parametric residual bootstrap
+# Bootstrap uncertainty for KCL-22: supports i.i.d. parametric residual bootstrap
 #' and replicate-level wild cluster bootstrap (preserving within-replicate correlation)
 bootstrap_kcl22 <- function(fit_obj, replicate_ids, t_grid, B = B_BOOT_KCL22,
                             method = c("parametric", "cluster_wild"),
@@ -941,7 +941,7 @@ bootstrap_kcl22 <- function(fit_obj, replicate_ids, t_grid, B = B_BOOT_KCL22,
 # Reference: Sprouffske & Wagner (2016), BMC Bioinformatics 17:172 (growthcurver)
 # ##############################################################################
 
-#' Strictly leakage-free evaluation of one microbial well (consistent settings)
+# Strictly leakage-free evaluation of one microbial well (consistent settings)
 evaluate_one_well <- function(w, gd, k_folds = 5L, n_starts_full = 40L,
                               n_starts_cv = 20L, iter_max = 1000L,
                               models = get_model_list(), seed = 42) {
@@ -1001,7 +1001,7 @@ evaluate_one_well <- function(w, gd, k_folds = 5L, n_starts_full = 40L,
   do.call(rbind, rows)
 }
 
-#' Parallelized parametric residual bootstrap for Well A1 (populates ALL Table 8 rows)
+# Parallelized parametric residual bootstrap for Well A1 (populates ALL Table 8 rows)
 bootstrap_wellA1 <- function(fit_obj, B = B_BOOT_WELLA1, n_starts = 15L, seed = 2026) {
   t_rel <- fit_obj$time_rel; y_hat <- fit_obj$fitted; n <- length(y_hat)
   sigma_eps <- sqrt(fit_obj$sse_raw / (n - fit_obj$n_params))
@@ -1064,7 +1064,7 @@ bootstrap_wellA1 <- function(fit_obj, B = B_BOOT_WELLA1, n_starts = 15L, seed = 
   )
 }
 
-#' Safe parallel runner for multi-well microbial benchmark (fixes top-level on.exit)
+# Safe parallel runner for multi-well microbial benchmark (fixes top-level on.exit)
 run_microbial_plate_benchmark <- function(gd, wells_to_test, n_starts_full = 40L,
                                           n_starts_cv = 20L, iter_max = 1000L,
                                           models = get_model_list(), seed = 42) {
@@ -1273,23 +1273,23 @@ par_scen2  <- c(K = 100, y0 = 5, A = 0.40, t0 = 8,  sigma = 3.5)
 par_dgp4   <- c(K = 100, y0 = 2, A = 0.45, t0 = 8,  kappa = 2.0)
 
 if (RUN_PART_1A_RECOVERY) {
-  cat("\n==================== PART 1A: PARAMETER RECOVERY (TABLE 2) ====================\n")
+  cat("\n==================== PART 1A: PARAMETER RECOVERY (TABLE 1) ====================\n")
   mc_res1 <- run_mc_recovery(par_scen1, t_grid_sim, noise_sd = 1.5, N_MC = N_MC_RECOVERY)
   mc_res2 <- run_mc_recovery(par_scen2, t_grid_sim, noise_sd = 1.0, N_MC = N_MC_RECOVERY)
-  cat("\n--- Table 2: Scenario 1 (High Saturation, rho = 0.930) ---\n"); print(mc_res1$summary, row.names = FALSE)
-  cat("\n--- Table 2: Scenario 2 (Sub-Capacity Saturation, rho = 0.628) ---\n"); print(mc_res2$summary, row.names = FALSE)
+  cat("\n--- Table 1: Scenario 1 (High Saturation, rho = 0.930) ---\n"); print(mc_res1$summary, row.names = FALSE)
+  cat("\n--- Table 1: Scenario 2 (Sub-Capacity Saturation, rho = 0.628) ---\n"); print(mc_res2$summary, row.names = FALSE)
 }
 
 if (RUN_PART_1B_COMP) {
-  cat("\n==================== PART 1B: SCENARIO 1 COMPARISON (TABLE 3) =================\n")
+  cat("\n==================== PART 1B: SCENARIO 1 COMPARISON (TABLE 2) =================\n")
   comp_sim <- run_model_comparison_sim(par_scen1, t_grid_sim, noise_sd = 1.5, N_MC = N_MC_COMP)
-  cat("\n--- Table 3 Means ---\n"); print(comp_sim$means, row.names = FALSE)
-  cat("\n--- Table 3 MCSEs ---\n"); print(comp_sim$mcse, row.names = FALSE)
-  cat("\n--- Table 3 Wins ---\n");  print(comp_sim$wins)
+  cat("\n--- Table 2 Means ---\n"); print(comp_sim$means, row.names = FALSE)
+  cat("\n--- Table 2 MCSEs ---\n"); print(comp_sim$mcse, row.names = FALSE)
+  cat("\n--- Table 2 Wins ---\n");  print(comp_sim$wins)
 }
 
 if (RUN_PART_1C_NEUTRAL) {
-  cat("\n==================== PART 1C: MODEL-NEUTRAL DGP 4 (TABLE 4) ===================\n")
+  cat("\n==================== PART 1C: MODEL-NEUTRAL DGP 4 (TABLE 3) ===================\n")
   R_inf_4 <- par_dgp4["A"] * par_dgp4["t0"] *
     exp(par_dgp4["kappa"] + lgamma(par_dgp4["kappa"] + 1) - (par_dgp4["kappa"] + 1) * log(par_dgp4["kappa"]))
   K_eff_4 <- par_dgp4["K"] * plogis(log(par_dgp4["y0"] / (par_dgp4["K"] - par_dgp4["y0"])) + R_inf_4)
@@ -1297,13 +1297,13 @@ if (RUN_PART_1C_NEUTRAL) {
               R_inf_4, K_eff_4, K_eff_4 / par_dgp4["K"]))
 
   dgp4_res <- run_model_neutral_sim(par_dgp4, t_grid_sim, noise_sd = 1.5, N_MC = N_MC_NEUTRAL)
-  cat("\n--- Table 4 Means ---\n"); print(dgp4_res$means, row.names = FALSE)
-  cat("\n--- Table 4 MCSEs ---\n"); print(dgp4_res$mcse, row.names = FALSE)
-  cat("\n--- Table 4 Wins ---\n");  print(dgp4_res$wins)
+  cat("\n--- Table 3 Means ---\n"); print(dgp4_res$means, row.names = FALSE)
+  cat("\n--- Table 3 MCSEs ---\n"); print(dgp4_res$mcse, row.names = FALSE)
+  cat("\n--- Table 3 Wins ---\n");  print(dgp4_res$wins)
 }
 
 if (RUN_PART_2_KCL22) {
-  cat("\n==================== PART 2: KCL-22 LEUKEMIA CELLS (TABLES 5-6) ===============\n")
+  cat("\n==================== PART 2: KCL-22 LEUKEMIA CELLS (TABLES 4-5) ===============\n")
   df_kcl22     <- load_kcl22_official()
   groups_order <- c("IM160, gen 1", "IM240, gen 1", "IM160, gen 2", "IM240, gen 2")
   traj_list <- list(); rate_list <- list()
@@ -1339,7 +1339,7 @@ if (RUN_PART_2_KCL22) {
 }
 
 if (RUN_PART_3_MICROBIAL && requireNamespace("growthcurver", quietly = TRUE)) {
-  cat("\n==================== PART 3: MICROBIAL PLATE-READER (TABLES 7-10) =============\n")
+  cat("\n==================== PART 3: MICROBIAL PLATE-READER (TABLES 6-9) =============\n")
   data("growthdata", package = "growthcurver")
   models_used <- get_model_list()
 
@@ -1381,11 +1381,11 @@ if (RUN_PART_3_MICROBIAL && requireNamespace("growthcurver", quietly = TRUE)) {
     models = models_used, seed = 42
   )
 
-  cat("\n--- Table 7 (Well A1 Full Comparison, Leakage-Free) ---\n")
+  cat("\n--- Table 6 (Well A1 Full Comparison, Leakage-Free) ---\n")
   print(subset(plate_res$raw, Series == "A1"), row.names = FALSE)
-  cat(sprintf("\n--- Table 9 (Mean Metrics Across %d Wells) ---\n", length(wells_to_test)))
+  cat(sprintf("\n--- Table 8 (Mean Metrics Across %d Wells) ---\n", length(wells_to_test)))
   print(plate_res$means, row.names = FALSE)
-  cat(sprintf("\n--- Table 10 (Tie-Aware Win Counts Across %d Wells) ---\n", length(wells_to_test)))
+  cat(sprintf("\n--- Table 9 (Tie-Aware Win Counts Across %d Wells) ---\n", length(wells_to_test)))
   print(plate_res$wins)
 }
 
@@ -1403,16 +1403,16 @@ if (RUN_PART_3_WEIBULL_PATCH && requireNamespace("growthcurver", quietly = TRUE)
     models = "weibull", seed = 42
   )
 
-  cat("\n--- Updated Weibull Row for Table 7 (Well A1) ---\n")
+  cat("\n--- Updated Weibull Row for Table 6 (Well A1) ---\n")
   print(subset(weib_res$raw, Series == "A1"), row.names = FALSE)
 
-  cat(sprintf("\n--- Updated Weibull Row for Table 9 (Mean Across %d Wells) ---\n", length(wells_to_test)))
+  cat(sprintf("\n--- Updated Weibull Row for Table 8 (Mean Across %d Wells) ---\n", length(wells_to_test)))
   print(weib_res$means, row.names = FALSE)
 
   cat(sprintf("\n--- Per-Well Weibull Metrics (%d Wells) ---\n", length(wells_to_test)))
   print(weib_res$raw, row.names = FALSE)
 
-  # If plate_res from an earlier Part 3 run is in the workspace, splice and reprint Tables 7, 9, 10
+  # If plate_res from an earlier Part 3 run is in the workspace, splice and reprint Tables 6, 8, 9
   if (exists("plate_res") && is.list(plate_res) && !is.null(plate_res$raw)) {
     models_used <- get_model_list()
     raw_updated <- rbind(subset(plate_res$raw, Model != "weibull"), weib_res$raw)
@@ -1426,9 +1426,9 @@ if (RUN_PART_3_WEIBULL_PATCH && requireNamespace("growthcurver", quietly = TRUE)
       CV_MSE       = count_wins_tie_aware(raw_updated, "Series", "CV_MSE", models_used),
       Forward_RMSE = count_wins_tie_aware(raw_updated, "Series", "Forward_RMSE", models_used)
     )
-    cat("\n--- Spliced Table 9 (All Models, Updated Weibull) ---\n")
+    cat("\n--- Spliced Table 8 (All Models, Updated Weibull) ---\n")
     print(plate_res$means, row.names = FALSE)
-    cat("\n--- Spliced Table 10 (Tie-Aware Win Counts, Updated Weibull) ---\n")
+    cat("\n--- Spliced Table 9 (Tie-Aware Win Counts, Updated Weibull) ---\n")
     print(plate_res$wins)
   }
 
