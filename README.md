@@ -26,7 +26,7 @@ install.packages(c("ggplot2", "growthcurver"))
 ```
 
 ### Running the Replication Script
-1. Open `R_Code_BMB_refactored.R` and enable the desired sections in the **Global Execution Configuration** block at the top of the script:
+1. Open `R_Code.R` and enable the desired sections in the **Global Execution Configuration** block at the top of the script:
    ```r
    RUN_PART_1A_RECOVERY     <- TRUE   # Table 2: Monte Carlo parameter recovery
    RUN_PART_1B_COMP         <- TRUE   # Table 3: Scenario 1 cross-model comparison
@@ -41,7 +41,7 @@ install.packages(c("ggplot2", "growthcurver"))
    * `WELLS_MODE`: `"rowA"` (Wells `A1`–`A12`, as reported in the manuscript) or `"all96"` (extends the identical pipeline to all 96 wells `A1`–`H12`).
 3. Source the script:
    ```r
-   source("R_Code_BMB_refactored.R")
+   source("R_Code.R")
    ```
 
 ---
@@ -69,7 +69,7 @@ install.packages(c("ggplot2", "growthcurver"))
 
 ## Nomenclature and Optimization Box Bounds
 
-The table below documents the primary mathematical symbols, derived biological quantities, and exact box constraints enforced during bounded multi-start `nlminb()` optimization across all seven competing specifications in `R_Code_BMB_refactored.R`.
+The table below documents the primary mathematical symbols, derived biological quantities, and exact box constraints enforced during bounded multi-start `nlminb()` optimization across all seven competing specifications in `R_Code.R`.
 
 Here, $t_{\mathrm{span}} = \max(t_{\mathrm{rel}})$, $y_{\max} = \max(y_{\mathrm{sc}})$, $\bar{y}_0 = \max(\overline{y}_{\mathrm{sc}}(t_{\min}), 10^{-4})$, $u_{p_0} = \min(0.95, \max(0.50, 2\bar{y}_0 / y_{\max}))$, and $K_{\mathrm{sc}} = K / 10^6$.
 
