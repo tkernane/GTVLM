@@ -1,0 +1,1452 @@
+# ==============================================================================
+# MASTER REPLICATION SCRIPT (BMB SUBMISSION VERSION)
+# Manuscript: "A Logistic Growth Model with a Gaussian Time-Varying Rate for
+#              Adapting Cell and Microbial Populations"
+# Authors:    Redouane Betrouni & Tewfik Kernane
+# Target:     Bulletin of Mathematical Biology (Springer)
+#
+# Key Methodological & Reproducibility Safeguards:
+#   1. Strictly leakage-free CV and forward-forecasting holdouts (no full-data
+#      warm starts passed into training folds).
+#   2. Strict convergence filtering (nlminb convergence == 0 preferred, with
+#      explicit warning and fallback only if zero starts converge) plus
+#      box-boundary hit diagnostics.
+#   3. Uncensored Gaussian additive noise in identity-scale simulations (no
+#      silent pmax(..., 1e-4) lag-phase truncation).
+#   4. Harmonized free-K optimization bounds across all competing models and
+#      optional inclusion of the closed-form 2-segment Piecewise-Linear model
+#      (Lindstrom & Friedman, 2020) as a 7th NLS competitor.
+#   5. Parallelized Monte Carlo engines (Parts 1A, 1B, 1C) with Monte Carlo SEs,
+#      medians/IQRs, and tie-aware win counts.
+#   6. Both parametric residual bootstrap and replicate-level wild cluster
+#      bootstrap for longitudinal KCL-22 cultures, plus complete bootstrap CIs
+#      for all derived biological quantities in Well A1.
+#   7. Bulletin of Mathematical Biology (BMB) compliant EPS figures:
+#      Fig1.eps - Fig4.eps (no embedded titles, Helvetica sans-serif font,
+#      (a)/(b) panel labels, corrected r(t) units, clean model names, and
+#      residual diagnostic panel in Fig3.eps).
+#
+# Required CRAN packages: ggplot2, growthcurver (plus base R: stats, parallel,
+#                         tools, grid)
+# ==============================================================================
+
+library(ggplot2)
+library(parallel)
+library(grid)
+
+# ------------------------------------------------------------------------------
+# GLOBAL EXECUTION CONFIGURATION
+# ------------------------------------------------------------------------------
+RUN_PART_1A_RECOVERY <- FALSE   # Table 2: Monte Carlo parameter recovery
+RUN_PART_1B_COMP     <- FALSE   # Table 3: Scenario 1 cross-model comparison
+RUN_PART_1C_NEUTRAL  <- FALSE   # Table 4: Model-neutral Gamma-rate DGP 4
+RUN_PART_2_KCL22     <- FALSE   # Tables 5-6, Fig1.eps, Fig2.eps
+RUN_PART_3_MICROBIAL     <- FALSE   # Tables 7-10, Fig3.eps, Fig4.eps (full run)
+RUN_PART_3_WEIBULL_PATCH <- TRUE   # Fast (~20 s) Part 3 Weibull-only patch + Fig3.eps
+
+# Publication-grade replication counts (adjust downward for quick smoke tests)
+N_MC_RECOVERY        <- 100L    # Recommended >= 100 (or 200) for Table 2
+N_MC_COMP            <- 100L    # Recommended >= 100 for Table 3
+N_MC_NEUTRAL         <- 100L    # Recommended >= 100 for Table 4
+B_BOOT_KCL22         <- 500L    # Recommended >= 500 for Table 6 & Figs 1-2
+B_BOOT_WELLA1        <- 500L    # Recommended >= 500 for Table 8 & Fig 4
+
+# Competitor & plate benchmark options
+INCLUDE_PWLINEAR     <- TRUE    # Include closed-form 2-segment piecewise-linear NLS
+WELLS_MODE           <- "rowA"  # "rowA" (Wells A1-A12) or "all96" (all A1-H12 wells)
+K_UPPER_MULT_GLOBAL  <- 5.0     # Harmonized free-K upper bound multiplier across models
+EPS_FONT_FAMILY      <- "Helvetica"
+
+get_model_list <- function(include_pwlinear = INCLUDE_PWLINEAR) {
+  base_models <- c("gtvlm_gauss", "logistic", "gompertz", "richards", "ltvlms", "weibull")
+  if (include_pwlinear) c(base_models, "pwlinear") else base_models
+}
+
+MODEL_LABELS <- c(
+  gtvlm_gauss = "Gaussian GTVLM",
+  logistic    = "Standard Logistic",
+  gompertz    = "Gompertz",
+  richards    = "Richards",
+  ltvlms      = "LTVLMS",
+  weibull     = "Weibull",
+  pwlinear    = "Piecewise-Linear"
+)
+
+
+# ##############################################################################
+# PART 0: SHARED CORE ENGINE
+# ##############################################################################
+
+# ------------------------------------------------------------------------------
+# 0.1 Gaussian-Rate GTVLM Analytical Functions & Mathematical Properties
+# ------------------------------------------------------------------------------
+
+#' Gaussian intrinsic growth rate r(t)
+gtvlm_rate <- function(t, A, t0, sigma) {
+  A * exp(-0.5 * ((t - t0) / sigma)^2)
+}
+
+#' Cumulative growth integral R(t) = int_0^t r(tau) dtau (cancellation-safe form)
+gtvlm_cum_rate <- function(t, A, t0, sigma) {
+  A * sqrt(2 * pi) * sigma * (pnorm((t - t0) / sigma) - pnorm(-t0 / sigma))
+}
+
+#' Overflow-free evaluation of y(t) via Proposition 2 (logit-linearization)
+gtvlm_gauss <- function(t, K, y0, A, t0, sigma) {
+  if (any(c(K, y0, A, sigma) <= 0) || y0 >= K) return(rep(NA_real_, length(t)))
+  R_t <- gtvlm_cum_rate(t, A, t0, sigma)
+  K * plogis(log(y0 / (K - y0)) + R_t)
+}
+
+#' Closed-form inverse function t(y) for y in [y0, K_eff) (Proposition 4)
+gtvlm_inverse <- function(y, K, y0, A, t0, sigma) {
+  R_inf <- A * sqrt(2 * pi) * sigma * pnorm(t0 / sigma)
+  K_eff <- K * plogis(log(y0 / (K - y0)) + R_inf)
+  if (any(y < y0 | y >= K_eff)) stop("Target y must lie in [y0, K_eff).")
+  prob <- pnorm(-t0 / sigma) +
+    log((y * (K - y0)) / (y0 * (K - y))) / (A * sqrt(2 * pi) * sigma)
+  prob <- pmin(pmax(prob, 0), 1)
+  t0 + sigma * qnorm(prob)
+}
+
+#' Closed-form 2-segment continuous piecewise-linear cumulative integral R_pw(t)
+#' Knots at 0, t_ref / 2, t_ref with rates (r0, r_mid, r_T) (Lindstrom & Friedman 2020)
+pwlinear_cum_rate <- function(t, r0, r_mid, r_T, t_ref) {
+  t_m <- 0.5 * t_ref
+  s1  <- (r_mid - r0) / t_m
+  s2  <- (r_T - r_mid) / (t_ref - t_m)
+  R_m <- 0.5 * (r0 + r_mid) * t_m
+  out <- numeric(length(t))
+  seg1 <- t <= t_m
+  if (any(seg1)) {
+    ts <- t[seg1]
+    out[seg1] <- r0 * ts + 0.5 * s1 * ts^2
+  }
+  if (any(!seg1)) {
+    dt <- t[!seg1] - t_m
+    out[!seg1] <- R_m + r_mid * dt + 0.5 * s2 * dt^2
+  }
+  out
+}
+
+#' Derive all theoretical quantities (Propositions 1-4, Theorem 1, Corollary 1)
+gtvlm_properties <- function(K, y0, A, t0, sigma, T_auc = NULL) {
+  K <- unname(K); y0 <- unname(y0); A <- unname(A); t0 <- unname(t0); sigma <- unname(sigma)
+  R_inf <- A * sqrt(2 * pi) * sigma * pnorm(t0 / sigma)
+  K_eff <- K * plogis(log(y0 / (K - y0)) + R_inf)
+  rho   <- K_eff / K
+  y_t0  <- gtvlm_gauss(t0, K, y0, A, t0, sigma)
+
+  # Unique inflection point via g(t) = r(t)*(1 - 2*y(t)/K) - (t - t0)/sigma^2 = 0
+  g_fun <- function(t) {
+    rt <- gtvlm_rate(t, A, t0, sigma)
+    yt <- gtvlm_gauss(t, K, y0, A, t0, sigma)
+    rt * (1 - 2 * yt / K) - (t - t0) / (sigma^2)
+  }
+
+  t_star <- NA_real_; y_star <- NA_real_; peak_vel <- NA_real_
+  if (is.finite(g_fun(0)) && g_fun(0) > 0) {
+    upper <- max(t0 + 6 * sigma, 10)
+    while (is.finite(g_fun(upper)) && g_fun(upper) > 0 && upper < 1e6) upper <- upper * 2
+    if (is.finite(g_fun(upper)) && g_fun(upper) <= 0) {
+      t_star   <- uniroot(g_fun, interval = c(0, upper), tol = 1e-10)$root
+      y_star   <- gtvlm_gauss(t_star, K, y0, A, t0, sigma)
+      peak_vel <- gtvlm_rate(t_star, A, t0, sigma) * y_star * (1 - y_star / K)
+    }
+  }
+
+  # Corrected Proposition 4 existence condition: y0 <= K/2 < K_eff
+  t_half_K <- if (y0 <= K / 2 && K_eff > K / 2) {
+    if (abs(y0 - K / 2) < 1e-12) 0 else gtvlm_inverse(K / 2, K, y0, A, t0, sigma)
+  } else {
+    NA_real_
+  }
+  t_half_Keff <- if (y0 <= K_eff / 2) {
+    if (abs(y0 - K_eff / 2) < 1e-12) 0 else gtvlm_inverse(K_eff / 2, K, y0, A, t0, sigma)
+  } else {
+    NA_real_
+  }
+  t_dt_init <- if (2 * y0 < K_eff) gtvlm_inverse(2 * y0, K, y0, A, t0, sigma) else NA_real_
+  t_dt_min  <- log(2) / gtvlm_rate(max(0, t0), A, t0, sigma)
+
+  auc_val <- if (!is.null(T_auc) && is.finite(T_auc) && T_auc > 0) {
+    tryCatch(
+      integrate(function(u) gtvlm_gauss(u, K, y0, A, t0, sigma), lower = 0, upper = T_auc)$value,
+      error = function(e) NA_real_
+    )
+  } else {
+    NA_real_
+  }
+
+  list(
+    R_inf = R_inf, K_eff = K_eff, saturation_ratio = rho,
+    y_at_t0 = y_t0, t_inflection = t_star, y_inflection = y_star,
+    rel_inflection_height = y_star / K, peak_velocity = peak_vel,
+    t_half_K = t_half_K, t_half_Keff = t_half_Keff,
+    t_doubling_init = t_dt_init, t_doubling_min = t_dt_min,
+    auc = auc_val
+  )
+}
+
+# ------------------------------------------------------------------------------
+# 0.2 Latin Hypercube Sampling, Evaluation Metrics & Tie-Aware Win Counter
+# ------------------------------------------------------------------------------
+
+#' Zero-dependency Latin Hypercube Sampler over box bounds
+lhs_design <- function(n, lower, upper, seed = 42) {
+  set.seed(seed)
+  d <- length(lower)
+  mat <- matrix(NA_real_, nrow = n, ncol = d)
+  for (j in seq_len(d)) {
+    perm <- sample.int(n)
+    u <- (perm - runif(n)) / n
+    mat[, j] <- lower[j] + u * (upper[j] - lower[j])
+  }
+  colnames(mat) <- names(lower)
+  mat
+}
+
+#' Fit metrics under standard Gaussian likelihood (k = q + 1) or constant-free convention
+compute_metrics <- function(observed, predicted, n_params,
+                            convention = c("standard", "paper")) {
+  convention <- match.arg(convention)
+  n <- length(observed)
+  sse <- sum((observed - predicted)^2)
+  mse <- sse / n
+  rmse <- sqrt(mse)
+  tss <- sum((observed - mean(observed))^2)
+  r2 <- if (tss > 0) 1 - sse / tss else NA_real_
+
+  if (convention == "standard") {
+    k_ll <- n_params + 1L
+    aic  <- n * log(mse) + n * (log(2 * pi) + 1) + 2 * k_ll
+    bic  <- n * log(mse) + n * (log(2 * pi) + 1) + k_ll * log(n)
+    aicc <- if (n - k_ll - 1 > 0) aic + (2 * k_ll * (k_ll + 1)) / (n - k_ll - 1) else NA_real_
+  } else {
+    aic  <- n * log(mse) + 2 * n_params
+    bic  <- n * log(mse) + n_params * log(n)
+    aicc <- if (n - n_params - 1 > 0) aic + (2 * n_params * (n_params + 1)) / (n - n_params - 1) else NA_real_
+  }
+
+  data.frame(MSE = mse, RMSE = rmse, R2 = r2, AIC = aic, BIC = bic, AICc = aicc)
+}
+
+#' Tie-aware win counter (logs exact ties instead of silently favoring index 1)
+count_wins_tie_aware <- function(df, group_col, metric_col, models, tol = 1e-12) {
+  groups <- split(df, df[[group_col]])
+  wins <- setNames(numeric(length(models)), models)
+  n_ties <- 0L
+  for (g in groups) {
+    vals <- g[[metric_col]]
+    m_min <- min(vals, na.rm = TRUE)
+    winners <- g$Model[which(abs(vals - m_min) <= tol)]
+    if (length(winners) > 1L) n_ties <- n_ties + 1L
+    for (w in winners) wins[w] <- wins[w] + 1 / length(winners)
+  }
+  if (n_ties > 0L) message(sprintf("Note: %d tie(s) detected for %s; split credit assigned.", n_ties, metric_col))
+  attr(wins, "n_ties") <- n_ties
+  wins
+}
+
+#' Check whether an optimum sits on a box boundary
+check_bound_hit <- function(par, lower, upper, rel_tol = 1e-5) {
+  span <- pmax(abs(upper - lower), 1e-12)
+  near_lo <- (par - lower) <= rel_tol * span
+  near_hi <- (upper - par) <= rel_tol * span
+  setNames(near_lo | near_hi, names(lower))
+}
+
+# ------------------------------------------------------------------------------
+# 0.3 Unified Bounded Multi-Start Estimators (Strict Convergence & Equal Bounds)
+# ------------------------------------------------------------------------------
+
+#' Run bounded nlminb multi-start with strict preference for converged starts
+run_nlminb_multistart <- function(starts, obj_fn, lower, upper, iter_max = 1000L) {
+  best_conv_obj <- Inf; best_conv_fit <- NULL; n_conv <- 0L
+  best_any_obj  <- Inf; best_any_fit  <- NULL
+
+  for (i in seq_len(nrow(starts))) {
+    fi <- tryCatch(
+      nlminb(as.numeric(starts[i, ]), obj_fn,
+             lower = as.numeric(lower), upper = as.numeric(upper),
+             control = list(iter.max = iter_max, eval.max = 2L * iter_max, rel.tol = 1e-10)),
+      error = function(e) NULL
+    )
+    if (!is.null(fi) && is.finite(fi$objective) && fi$objective < 1e29) {
+      if (fi$objective < best_any_obj) {
+        best_any_obj <- fi$objective; best_any_fit <- fi
+      }
+      if (fi$convergence == 0L) {
+        n_conv <- n_conv + 1L
+        if (fi$objective < best_conv_obj) {
+          best_conv_obj <- fi$objective; best_conv_fit <- fi
+        }
+      }
+    }
+  }
+
+  if (!is.null(best_conv_fit)) {
+    return(list(fit = best_conv_fit, n_converged = n_conv, converged = TRUE))
+  }
+  if (!is.null(best_any_fit)) {
+    warning("No nlminb start achieved convergence == 0; returning best finite iterate.")
+    return(list(fit = best_any_fit, n_converged = 0L, converged = FALSE))
+  }
+  stop("All multi-start optimization attempts failed.")
+}
+
+#' Fit Gaussian-Rate GTVLM (free or fixed K, identity or log error scale)
+fit_gtvlm_unified <- function(time, response,
+                              t_origin = min(time),
+                              K_fixed = NULL,
+                              error_scale = c("identity", "log"),
+                              scale_factor = 1,
+                              n_starts = 30L,
+                              warm_start = NULL,
+                              iter_max = 1000L,
+                              K_upper_mult = K_UPPER_MULT_GLOBAL,
+                              seed = 42) {
+  error_scale <- match.arg(error_scale)
+  t_rel <- as.numeric(time) - t_origin
+  y_raw <- as.numeric(response)
+  y_sc  <- y_raw / scale_factor
+  n     <- length(y_sc)
+  t_span <- max(t_rel)
+  y_max  <- max(y_sc)
+  y0_bar <- max(mean(y_sc[t_rel == min(t_rel)]), 1e-4)
+
+  loss_fn <- function(pred_sc) {
+    if (any(!is.finite(pred_sc)) || any(pred_sc <= 0)) return(1e30)
+    if (error_scale == "log") sum((log(y_sc) - log(pred_sc))^2) else sum((y_sc - pred_sc)^2)
+  }
+
+  if (!is.null(K_fixed)) {
+    K_sc  <- K_fixed / scale_factor
+    lower <- c(p0 = 1e-4, A = 0.01, t0 = -1.0 * t_span, sigma = 0.25)
+    upper <- c(p0 = min(0.50, max(0.25, 3.0 * y0_bar / K_sc)), A = 5.0,
+               t0 = 2.5 * t_span, sigma = 4.0 * t_span)
+    n_p   <- 4L
+    obj_fn <- function(par) loss_fn(gtvlm_gauss(t_rel, K_sc, par[1] * K_sc, par[2], par[3], par[4]))
+  } else {
+    # Harmonized K lower bound (0.8 * y_max) & upper bound (K_upper_mult * y_max)
+    lower <- c(K = y_max * 0.8, p0 = 1e-6, A = 1e-4,
+               t0 = -0.25 * t_span, sigma = max(t_span / 50, 1e-3))
+    upper <- c(K = y_max * K_upper_mult, p0 = min(0.95, max(0.50, (2.0 * y0_bar) / y_max)),
+               A = 10 / max(t_span / n, 1e-3), t0 = 1.25 * t_span, sigma = 3.0 * t_span)
+    n_p   <- 5L
+    obj_fn <- function(par) loss_fn(gtvlm_gauss(t_rel, par[1], par[2] * par[1], par[3], par[4], par[5]))
+  }
+
+  starts <- lhs_design(n_starts, lower, upper, seed = seed)
+  if (!is.null(warm_start)) {
+    ws <- pmin(pmax(as.numeric(warm_start), lower + 1e-7), upper - 1e-7)
+    starts <- rbind(ws, starts)
+  }
+
+  opt <- run_nlminb_multistart(starts, obj_fn, lower, upper, iter_max = iter_max)
+  ph  <- setNames(opt$fit$par, names(lower))
+  hit <- check_bound_hit(ph, lower, upper)
+
+  if (!is.null(K_fixed)) {
+    coefs <- c(K = K_fixed, y0 = ph["p0"] * K_fixed, A = ph["A"], t0 = ph["t0"], sigma = ph["sigma"])
+  } else {
+    K_hat <- ph["K"] * scale_factor
+    coefs <- c(K = K_hat, y0 = ph["p0"] * K_hat, A = ph["A"], t0 = ph["t0"], sigma = ph["sigma"])
+  }
+  names(coefs) <- c("K", "y0", "A", "t0", "sigma")
+
+  fitted_raw <- gtvlm_gauss(t_rel, coefs["K"], coefs["y0"], coefs["A"], coefs["t0"], coefs["sigma"])
+  props      <- gtvlm_properties(coefs["K"], coefs["y0"], coefs["A"], coefs["t0"], coefs["sigma"], T_auc = t_span)
+  met_est    <- if (error_scale == "log") compute_metrics(log(y_raw), log(fitted_raw), n_p) else compute_metrics(y_raw, fitted_raw, n_p)
+  met_raw    <- compute_metrics(y_raw, fitted_raw, n_p)
+
+  list(
+    model = "gtvlm_gauss", par_internal = ph, coefficients = coefs,
+    bounds = list(lower = lower, upper = upper), bound_hit = hit,
+    K_fixed = K_fixed, error_scale = error_scale, scale_factor = scale_factor,
+    n_params = n_p, t_origin = t_origin, time = as.numeric(time), time_rel = t_rel,
+    response = y_raw, fitted = fitted_raw, residuals = y_raw - fitted_raw,
+    sse_raw = sum((y_raw - fitted_raw)^2), n_converged = opt$n_converged,
+    converged = opt$converged, properties = props,
+    metrics_est = met_est, metrics_raw = met_raw
+  )
+}
+
+#' Fit Competing Growth Models (Logistic, Gompertz, Richards, LTVLMS, Weibull, Piecewise-Linear)
+fit_competitor_unified <- function(time, response,
+                                   model = c("logistic", "gompertz", "richards",
+                                             "ltvlms", "weibull", "pwlinear"),
+                                   t_origin = min(time),
+                                   K_fixed = NULL,
+                                   error_scale = c("identity", "log"),
+                                   scale_factor = 1,
+                                   n_starts = 30L,
+                                   warm_start = NULL,
+                                   iter_max = 1000L,
+                                   K_upper_mult = K_UPPER_MULT_GLOBAL,
+                                   seed = 42) {
+  model <- match.arg(model)
+  error_scale <- match.arg(error_scale)
+  t_rel <- as.numeric(time) - t_origin
+  y_raw <- as.numeric(response)
+  y_sc  <- y_raw / scale_factor
+  y_max <- max(y_sc); t_span <- max(t_rel)
+  K_sc  <- if (!is.null(K_fixed)) K_fixed / scale_factor else NULL
+
+  loss_fn <- function(pred_sc) {
+    if (any(!is.finite(pred_sc)) || any(pred_sc <= 0)) return(1e30)
+    if (error_scale == "log") sum((log(y_sc) - log(pred_sc))^2) else sum((y_sc - pred_sc)^2)
+  }
+
+  if (is.null(K_sc)) {
+    # Harmonized Free-K parameterizations (all K in [0.8 * y_max, K_upper_mult * y_max])
+    if (model == "logistic") {
+      model_pred_fn <- function(p, tt) p[1] * plogis(log(p[2] / (1 - p[2])) + p[3] * tt)
+      lower <- c(K = y_max * 0.8, p0 = 1e-6, r = 1e-4)
+      upper <- c(K = y_max * K_upper_mult, p0 = 0.95, r = 10)
+    } else if (model == "gompertz") {
+      model_pred_fn <- function(p, tt) p[1] * exp(log(p[2]) * exp(-p[3] * tt))
+      lower <- c(K = y_max * 0.8, p0 = 1e-6, r = 1e-4)
+      upper <- c(K = y_max * K_upper_mult, p0 = 0.95, r = 10)
+    } else if (model == "richards") {
+      model_pred_fn <- function(p, tt) {
+        ex <- pmax(pmin(-p[4] * p[3] * tt, 500), -500)
+        p[1] / (1 + (p[2]^(-p[4]) - 1) * exp(ex))^(1 / p[4])
+      }
+      lower <- c(K = y_max * 0.8, p0 = 1e-6, r = 1e-4, nu = 0.05)
+      upper <- c(K = y_max * K_upper_mult, p0 = 0.95, r = 10, nu = 8)
+    } else if (model == "ltvlms") {
+      model_pred_fn <- function(p, tt) {
+        ex <- pmax(pmin(-p[5] * (p[3] * tt + 0.5 * p[4] * tt^2), 500), -500)
+        p[1] / (1 + (p[2]^(-p[5]) - 1) * exp(ex))^(1 / p[5])
+      }
+      lower <- c(K = y_max * 0.8, p0 = 1e-6, r0 = -2, r1 = -2 / max(t_span, 1), nu = 0.05)
+      upper <- c(K = y_max * K_upper_mult, p0 = 0.95, r0 = 10, r1 = 2 / max(t_span, 1), nu = 8)
+    } else if (model == "weibull") {
+      # Scale-invariant bijection of y(t) = alpha - beta * exp(-k * t^m):
+      # beta = alpha * (1 - p0), k = lambda^(-m) => y(t) = alpha * [1 - (1 - p0) * exp(-(t/lambda)^m)]
+      model_pred_fn <- function(p, tt) {
+        ex <- pmin((pmax(tt, 0) / p[3])^p[4], 700)
+        p[1] * (1 - (1 - p[2]) * exp(-ex))
+      }
+      lower <- c(alpha = y_max * 0.8, p0 = 1e-6, lambda = max(0.02 * t_span, 1e-3), m = 0.2)
+      upper <- c(alpha = y_max * K_upper_mult, p0 = 0.95, lambda = 3.0 * t_span, m = 15.0)
+    } else if (model == "pwlinear") {
+      t_ref_fit <- max(t_span, 1e-6)
+      model_pred_fn <- function(p, tt) {
+        R_pw <- pwlinear_cum_rate(tt, p[3], p[4], p[5], t_ref = t_ref_fit)
+        p[1] * plogis(log(p[2] / (1 - p[2])) + R_pw)
+      }
+      lower <- c(K = y_max * 0.8, p0 = 1e-6, r0 = -2, r_mid = -2, r_T = -2)
+      upper <- c(K = y_max * K_upper_mult, p0 = 0.95, r0 = 10, r_mid = 10, r_T = 10)
+    }
+  } else {
+    # Fixed-K parameterizations (used in KCL-22 assays)
+    if (model == "logistic") {
+      model_pred_fn <- function(p, tt) K_sc * plogis(log(p[1] / (1 - p[1])) + p[2] * tt)
+      lower <- c(p0 = 1e-4, r = 1e-3); upper <- c(p0 = 0.50, r = 5.0)
+    } else if (model == "gompertz") {
+      model_pred_fn <- function(p, tt) K_sc * exp(log(p[1]) * exp(-p[2] * tt))
+      lower <- c(p0 = 1e-4, r = 1e-3); upper <- c(p0 = 0.50, r = 5.0)
+    } else if (model == "richards") {
+      model_pred_fn <- function(p, tt) {
+        ex <- pmax(pmin(-p[3] * p[2] * tt, 500), -500)
+        K_sc / (1 + (p[1]^(-p[3]) - 1) * exp(ex))^(1 / p[3])
+      }
+      lower <- c(p0 = 1e-4, r = 1e-3, nu = 0.05); upper <- c(p0 = 0.50, r = 5.0, nu = 6.0)
+    } else if (model == "ltvlms") {
+      model_pred_fn <- function(p, tt) {
+        ex <- pmax(pmin(-p[4] * (p[2] * tt + 0.5 * p[3] * tt^2), 500), -500)
+        K_sc / (1 + (p[1]^(-p[4]) - 1) * exp(ex))^(1 / p[4])
+      }
+      lower <- c(p0 = 1e-4, r0 = -1.0, r1 = -1.0, nu = 0.05)
+      upper <- c(p0 = 0.50, r0 =  5.0, r1 =  2.0, nu = 6.0)
+    } else if (model == "weibull") {
+      model_pred_fn <- function(p, tt) K_sc - p[1] * exp(-p[2] * (pmax(tt, 0)^p[3]))
+      lower <- c(beta = 0.5 * K_sc, k = 1e-4, m = 0.2)
+      upper <- c(beta = K_sc * 0.9999, k = 5.0, m = 8.0)
+    } else if (model == "pwlinear") {
+      t_ref_fit <- max(t_span, 1e-6)
+      model_pred_fn <- function(p, tt) {
+        R_pw <- pwlinear_cum_rate(tt, p[2], p[3], p[4], t_ref = t_ref_fit)
+        K_sc * plogis(log(p[1] / (1 - p[1])) + R_pw)
+      }
+      lower <- c(p0 = 1e-4, r0 = -1.0, r_mid = -1.0, r_T = -1.0)
+      upper <- c(p0 = 0.50, r0 =  5.0, r_mid =  5.0, r_T =  5.0)
+    }
+  }
+
+  n_p <- length(lower)
+  starts <- lhs_design(n_starts, lower, upper, seed = seed)
+  if (!is.null(warm_start)) {
+    ws <- pmin(pmax(as.numeric(warm_start), lower + 1e-7), upper - 1e-7)
+    starts <- rbind(ws, starts)
+  }
+
+  obj_fn <- function(par) loss_fn(model_pred_fn(par, t_rel))
+  opt <- run_nlminb_multistart(starts, obj_fn, lower, upper, iter_max = iter_max)
+  best_par <- setNames(opt$fit$par, names(lower))
+  hit <- check_bound_hit(best_par, lower, upper)
+
+  fitted_raw <- model_pred_fn(best_par, t_rel) * scale_factor
+  met_est <- if (error_scale == "log") compute_metrics(log(y_raw), log(fitted_raw), n_p) else compute_metrics(y_raw, fitted_raw, n_p)
+  met_raw <- compute_metrics(y_raw, fitted_raw, n_p)
+
+  list(
+    model = model, par = best_par,
+    bounds = list(lower = lower, upper = upper), bound_hit = hit,
+    n_converged = opt$n_converged, converged = opt$converged,
+    pred_fn = function(tt) model_pred_fn(best_par, tt) * scale_factor,
+    fitted = fitted_raw, n_params = n_p,
+    metrics_est = met_est, metrics_raw = met_raw
+  )
+}
+
+# List of global core symbols to export to parallel workers
+CORE_EXPORTS <- c(
+  "K_UPPER_MULT_GLOBAL", "gtvlm_rate", "gtvlm_cum_rate", "gtvlm_gauss",
+  "gtvlm_inverse", "pwlinear_cum_rate", "gtvlm_properties", "lhs_design",
+  "compute_metrics", "count_wins_tie_aware", "check_bound_hit",
+  "run_nlminb_multistart", "fit_gtvlm_unified", "fit_competitor_unified"
+)
+
+
+# ##############################################################################
+# PART 1: PARALLELIZED MONTE CARLO SIMULATION STUDY (SECTION 3 -> TABLES 2-4)
+# ##############################################################################
+
+#' Part 1A: Parallel Parameter Recovery & Identifiability (Uncensored Gaussian Noise)
+run_mc_recovery <- function(true_par, t_grid, noise_sd, N_MC = N_MC_RECOVERY,
+                            n_starts = 25L, seed = 2026) {
+  y_true <- gtvlm_gauss(t_grid, true_par["K"], true_par["y0"],
+                        true_par["A"], true_par["t0"], true_par["sigma"])
+  tp <- gtvlm_properties(true_par["K"], true_par["y0"],
+                         true_par["A"], true_par["t0"], true_par["sigma"])
+  target_vec <- c(true_par, K_eff = unname(tp$K_eff), t_star = unname(tp$t_inflection))
+
+  one_rep <- function(b) {
+    set.seed(seed + b)
+    # Strictly uncensored Gaussian noise matching Section 3.1 DGP
+    y_sim <- y_true + rnorm(length(t_grid), 0, noise_sd)
+    fb <- tryCatch(
+      fit_gtvlm_unified(t_grid, y_sim, t_origin = t_grid[1], n_starts = n_starts, seed = seed + b),
+      error = function(e) NULL
+    )
+    if (is.null(fb)) return(NULL)
+    list(
+      est = c(unname(fb$coefficients), unname(fb$properties$K_eff), unname(fb$properties$t_inflection)),
+      hit = c(unname(fb$bound_hit), FALSE, FALSE)
+    )
+  }
+
+  n_cores <- max(1L, min(detectCores() - 1L, N_MC))
+  cl <- makeCluster(n_cores)
+  on.exit(stopCluster(cl), add = TRUE)
+  clusterExport(cl, varlist = CORE_EXPORTS, envir = .GlobalEnv)
+  clusterExport(cl, varlist = c("y_true", "t_grid", "noise_sd", "n_starts", "seed"),
+                envir = environment())
+
+  t0_wall <- proc.time()
+  out_list <- parLapply(cl, seq_len(N_MC), one_rep)
+  stopCluster(cl); on.exit(NULL)
+  cat(sprintf("MC Recovery completed %d replications on %d cores in %.1f s.\n",
+              N_MC, n_cores, (proc.time() - t0_wall)[3]))
+
+  ok_idx <- !vapply(out_list, is.null, logical(1))
+  est_mat <- do.call(rbind, lapply(out_list[ok_idx], `[[`, "est"))
+  hit_mat <- do.call(rbind, lapply(out_list[ok_idx], `[[`, "hit"))
+  colnames(est_mat) <- names(target_vec)
+  colnames(hit_mat) <- names(target_vec)
+
+  valid   <- complete.cases(est_mat)
+  est_ok  <- est_mat[valid, , drop = FALSE]
+  hit_ok  <- hit_mat[valid, , drop = FALSE]
+  n_ok    <- nrow(est_ok)
+  err_mat <- sweep(est_ok, 2, target_vec, "-")
+  rel_err <- sweep(abs(err_mat), 2, abs(target_vec), "/")
+
+  means    <- colMeans(est_ok)
+  medians  <- apply(est_ok, 2, median)
+  iqrs     <- apply(est_ok, 2, IQR)
+  mcse_est <- apply(est_ok, 2, sd) / sqrt(n_ok)
+  bias     <- colMeans(err_mat)
+  rmse     <- sqrt(colMeans(err_mat^2))
+  rrmse    <- (rmse / abs(target_vec)) * 100
+  mre      <- colMeans(rel_err) * 100
+  hit_pct  <- colMeans(hit_ok) * 100
+  stopifnot(all(mre <= rrmse + 1e-8))
+
+  list(
+    summary = data.frame(
+      Parameter     = names(target_vec),
+      True          = round(as.numeric(target_vec), 4),
+      Mean_Est      = round(means, 4),
+      MCSE_Mean     = round(mcse_est, 4),
+      Median_Est    = round(medians, 4),
+      IQR           = round(iqrs, 4),
+      Bias          = round(bias, 4),
+      RMSE          = round(rmse, 4),
+      RRMSE_pct     = round(rrmse, 2),
+      MRE_pct       = round(mre, 2),
+      Bound_Hit_pct = round(hit_pct, 1),
+      row.names     = NULL
+    ),
+    estimates = est_ok, success_rate = n_ok / N_MC
+  )
+}
+
+#' Part 1B: Parallel Scenario 1 Cross-Model Comparison (Uncensored, Leakage-Free)
+run_model_comparison_sim <- function(true_par, t_grid, noise_sd, N_MC = N_MC_COMP,
+                                     train_frac = 0.8, n_starts = 25L,
+                                     models = get_model_list(), seed = 100) {
+  y_true  <- gtvlm_gauss(t_grid, true_par["K"], true_par["y0"],
+                         true_par["A"], true_par["t0"], true_par["sigma"])
+  n_train <- floor(length(t_grid) * train_frac)
+  t0_glob <- t_grid[1]
+
+  one_rep <- function(b) {
+    set.seed(seed + b)
+    y_sim <- y_true + rnorm(length(t_grid), 0, noise_sd)
+    t_tr <- t_grid[1:n_train]; y_tr <- y_sim[1:n_train]
+    t_te <- t_grid[(n_train + 1):length(t_grid)]; y_te <- y_sim[(n_train + 1):length(t_grid)]
+
+    rows_b <- lapply(models, function(m) {
+      if (m == "gtvlm_gauss") {
+        f_full <- fit_gtvlm_unified(t_grid, y_sim, t_origin = t0_glob,
+                                    n_starts = n_starts, iter_max = 600L, seed = seed + b)
+        f_tr   <- fit_gtvlm_unified(t_tr, y_tr, t_origin = t0_glob,
+                                    n_starts = n_starts, iter_max = 600L, seed = seed + 1000L + b)
+        cc     <- f_tr$coefficients
+        pr_te  <- gtvlm_gauss(t_te - t0_glob, cc["K"], cc["y0"], cc["A"], cc["t0"], cc["sigma"])
+        met    <- f_full$metrics_raw
+      } else {
+        f_full <- fit_competitor_unified(t_grid, y_sim, model = m, t_origin = t0_glob,
+                                         n_starts = n_starts, iter_max = 600L, seed = seed + b)
+        f_tr   <- fit_competitor_unified(t_tr, y_tr, model = m, t_origin = t0_glob,
+                                         n_starts = n_starts, iter_max = 600L, seed = seed + 1000L + b)
+        pr_te  <- f_tr$pred_fn(t_te - t0_glob)
+        met    <- f_full$metrics_raw
+      }
+      data.frame(rep = b, Model = m, RMSE = met$RMSE, R2 = met$R2, AIC = met$AIC,
+                 BIC = met$BIC, Forecast_RMSE = sqrt(mean((y_te - pr_te)^2)))
+    })
+    do.call(rbind, rows_b)
+  }
+
+  n_cores <- max(1L, min(detectCores() - 1L, N_MC))
+  cl <- makeCluster(n_cores)
+  on.exit(stopCluster(cl), add = TRUE)
+  clusterExport(cl, varlist = CORE_EXPORTS, envir = .GlobalEnv)
+  clusterExport(cl, varlist = c("y_true", "t_grid", "noise_sd", "n_train",
+                                "t0_glob", "models", "n_starts", "seed"),
+                envir = environment())
+
+  t0_wall <- proc.time()
+  all_res <- do.call(rbind, parLapply(cl, seq_len(N_MC), one_rep))
+  stopCluster(cl); on.exit(NULL)
+  cat(sprintf("Part 1B completed %d replications on %d cores in %.1f s.\n",
+              N_MC, n_cores, (proc.time() - t0_wall)[3]))
+
+  means <- aggregate(cbind(RMSE, R2, AIC, BIC, Forecast_RMSE) ~ Model, data = all_res, FUN = mean)
+  mcse  <- aggregate(cbind(RMSE, R2, AIC, BIC, Forecast_RMSE) ~ Model,
+                     data = all_res, FUN = function(x) sd(x) / sqrt(length(x)))
+  wins  <- rbind(
+    RMSE          = count_wins_tie_aware(all_res, "rep", "RMSE", models),
+    AIC           = count_wins_tie_aware(all_res, "rep", "AIC", models),
+    BIC           = count_wins_tie_aware(all_res, "rep", "BIC", models),
+    Forecast_RMSE = count_wins_tie_aware(all_res, "rep", "Forecast_RMSE", models)
+  )
+  list(means = means, mcse = mcse, wins = wins, raw = all_res)
+}
+
+# --- Part 1C: Model-Neutral Misspecification Benchmark (Gamma-Pulse DGP 4) ---
+
+#' Skewed Gamma-shaped intrinsic growth rate r_neu(t) (peaks at t = t0 with value A)
+gtvlm_gamma_rate <- function(t, A, t0, kappa) {
+  out <- numeric(length(t))
+  pos <- t > 0
+  out[pos] <- A * (t[pos] / t0)^kappa * exp(kappa * (1 - t[pos] / t0))
+  out
+}
+
+#' Exact closed-form cumulative integral R_neu(t) via Gamma CDF (overflow-safe)
+gtvlm_gamma_cum_rate <- function(t, A, t0, kappa) {
+  R_inf <- A * t0 * exp(kappa + lgamma(kappa + 1) - (kappa + 1) * log(kappa))
+  R_inf * pgamma(pmax(t, 0), shape = kappa + 1, rate = kappa / t0)
+}
+
+#' Exact solution y(t) under the model-neutral Gamma-rate DGP (DGP 4)
+gtvlm_gamma_dgp <- function(t, K, y0, A, t0, kappa) {
+  R_t <- gtvlm_gamma_cum_rate(t, A, t0, kappa)
+  K * plogis(log(y0 / (K - y0)) + R_t)
+}
+
+#' Run parallelized cross-model comparison under DGP 4 (all models misspecified)
+run_model_neutral_sim <- function(true_par, t_grid, noise_sd = 1.5, N_MC = N_MC_NEUTRAL,
+                                  train_frac = 0.8, n_starts = 25L,
+                                  models = get_model_list(), seed = 303) {
+  y_true  <- gtvlm_gamma_dgp(t_grid, true_par["K"], true_par["y0"],
+                             true_par["A"], true_par["t0"], true_par["kappa"])
+  n_train <- floor(length(t_grid) * train_frac)
+  t0_glob <- t_grid[1]
+
+  one_rep <- function(b) {
+    set.seed(seed + b)
+    # Strictly uncensored Gaussian noise
+    y_sim <- y_true + rnorm(length(t_grid), 0, noise_sd)
+    t_tr <- t_grid[1:n_train]; y_tr <- y_sim[1:n_train]
+    t_te <- t_grid[(n_train + 1):length(t_grid)]; y_te <- y_sim[(n_train + 1):length(t_grid)]
+
+    rows_b <- lapply(models, function(m) {
+      if (m == "gtvlm_gauss") {
+        f_full <- fit_gtvlm_unified(t_grid, y_sim, t_origin = t0_glob,
+                                    n_starts = n_starts, iter_max = 600L, seed = seed + b)
+        f_tr   <- fit_gtvlm_unified(t_tr, y_tr, t_origin = t0_glob,
+                                    n_starts = n_starts, iter_max = 600L, seed = seed + 1000L + b)
+        cc     <- f_tr$coefficients
+        pr_te  <- gtvlm_gauss(t_te - t0_glob, cc["K"], cc["y0"], cc["A"], cc["t0"], cc["sigma"])
+        met    <- f_full$metrics_raw
+      } else {
+        f_full <- fit_competitor_unified(t_grid, y_sim, model = m, t_origin = t0_glob,
+                                         n_starts = n_starts, iter_max = 600L, seed = seed + b)
+        f_tr   <- fit_competitor_unified(t_tr, y_tr, model = m, t_origin = t0_glob,
+                                         n_starts = n_starts, iter_max = 600L, seed = seed + 1000L + b)
+        pr_te  <- f_tr$pred_fn(t_te - t0_glob)
+        met    <- f_full$metrics_raw
+      }
+      data.frame(
+        rep = b, Model = m,
+        RMSE = met$RMSE, R2 = met$R2, AIC = met$AIC, BIC = met$BIC,
+        Forecast_RMSE = sqrt(mean((y_te - pr_te)^2))
+      )
+    })
+    do.call(rbind, rows_b)
+  }
+
+  n_cores <- max(1L, min(detectCores() - 1L, N_MC))
+  cl <- makeCluster(n_cores)
+  on.exit(stopCluster(cl), add = TRUE)
+  clusterExport(cl, varlist = c(CORE_EXPORTS, "gtvlm_gamma_cum_rate", "gtvlm_gamma_dgp"),
+                envir = .GlobalEnv)
+  clusterExport(cl, varlist = c("y_true", "t_grid", "noise_sd", "n_train",
+                                "t0_glob", "models", "n_starts", "seed"),
+                envir = environment())
+
+  t0_wall <- proc.time()
+  all_res <- do.call(rbind, parLapply(cl, seq_len(N_MC), one_rep))
+  stopCluster(cl); on.exit(NULL)
+  cat(sprintf("Part 1C (DGP 4) completed %d replications on %d cores in %.1f s.\n",
+              N_MC, n_cores, (proc.time() - t0_wall)[3]))
+
+  means <- aggregate(cbind(RMSE, R2, AIC, BIC, Forecast_RMSE) ~ Model, data = all_res, FUN = mean)
+  mcse  <- aggregate(cbind(RMSE, R2, AIC, BIC, Forecast_RMSE) ~ Model,
+                     data = all_res, FUN = function(x) sd(x) / sqrt(length(x)))
+  wins  <- rbind(
+    RMSE          = count_wins_tie_aware(all_res, "rep", "RMSE", models),
+    AIC           = count_wins_tie_aware(all_res, "rep", "AIC", models),
+    BIC           = count_wins_tie_aware(all_res, "rep", "BIC", models),
+    Forecast_RMSE = count_wins_tie_aware(all_res, "rep", "Forecast_RMSE", models)
+  )
+  list(means = means, mcse = mcse, wins = wins, raw = all_res)
+}
+
+
+# ##############################################################################
+# PART 2: REAL DATA APPLICATION 1 - KCL-22 LEUKEMIA CELLS (SECTION 4.1)
+# Reference: Lindstrom & Friedman (2020), BMC Bioinformatics 21:583
+# ##############################################################################
+
+load_kcl22_official <- function(csv_path = "ratrack_repo/ratrack-master/data/kcl22.csv",
+                                local_fallback = "kcl22.csv") {
+  if (!file.exists(csv_path) && file.exists(local_fallback)) {
+    csv_path <- local_fallback
+  }
+  if (!file.exists(csv_path)) {
+    message("Local kcl22.csv not found; downloading ratrack repository archive...")
+    zip_url <- "https://github.com/Sandalmoth/ratrack/archive/refs/heads/master.zip"
+    download.file(zip_url, destfile = "ratrack_master.zip", mode = "wb")
+    unzip("ratrack_master.zip", exdir = "ratrack_repo")
+  }
+  cat(sprintf("Loaded KCL-22 data from '%s' (MD5: %s)\n",
+              csv_path, unname(tools::md5sum(csv_path))))
+
+  df <- read.csv(csv_path, stringsAsFactors = FALSE)
+  df$cells <- (df$count / (df$sample1 * df$sample2)) * ifelse(is.na(df$dilute1), 1, df$dilute1)
+
+  # Exact quadruplicate coupling sets from ratrack/data/kcl22.toml
+  coupling_map <- list(
+    "IM160, gen 1" = c("kcl22.B2.g0", "kcl22.C2.g0", "kcl22.B3.g0", "kcl22.C3.g0"),
+    "IM240, gen 1" = c("kcl22.B4.g0", "kcl22.C4.g0", "kcl22.B5.g0", "kcl22.C5.g0"),
+    "IM160, gen 2" = c("kcl22.B2.g1", "kcl22.C2.g1", "kcl22.B3.g1", "kcl22.C3.g1"),
+    "IM240, gen 2" = c("kcl22.B4.g1", "kcl22.C4.g1", "kcl22.B5.g1", "kcl22.C5.g1")
+  )
+  df$treatment <- NA_character_
+  for (grp in names(coupling_map)) df$treatment[df$name %in% coupling_map[[grp]]] <- grp
+  df$replicate <- df$name
+  df$time_rel  <- ave(df$time, df$replicate, FUN = function(x) x - min(x))
+  df$is_last   <- ave(df$time_rel, df$replicate, FUN = function(x) as.numeric(x == max(x))) == 1
+  df[order(df$treatment, df$replicate, df$time_rel), ]
+}
+
+#' Strictly leakage-free evaluation of all models on one KCL-22 treatment group
+analyze_kcl22_group <- function(df_sub, K_fixed = 3e6, n_starts_full = 35L,
+                                n_starts_cv = 25L, models = get_model_list(),
+                                seed = 42) {
+  reps <- unique(df_sub$replicate)
+
+  res <- lapply(models, function(m) {
+    if (m == "gtvlm_gauss") {
+      f_full <- fit_gtvlm_unified(df_sub$time_rel, df_sub$cells, t_origin = 0, K_fixed = K_fixed,
+                                  error_scale = "log", scale_factor = 1e6, n_starts = n_starts_full,
+                                  iter_max = 800L, seed = seed)
+      # Strictly independent LORO-CV (NO warm_start from full-data fit)
+      sq_loro <- unlist(lapply(seq_along(reps), function(ri) {
+        tr <- df_sub[df_sub$replicate != reps[ri], ]; te <- df_sub[df_sub$replicate == reps[ri], ]
+        fr <- fit_gtvlm_unified(tr$time_rel, tr$cells, t_origin = 0, K_fixed = K_fixed,
+                                error_scale = "log", scale_factor = 1e6, n_starts = n_starts_cv,
+                                warm_start = NULL, iter_max = 800L, seed = seed + 100L + ri)
+        cc <- fr$coefficients
+        (te$cells - gtvlm_gauss(te$time_rel, cc["K"], cc["y0"], cc["A"], cc["t0"], cc["sigma"]))^2
+      }))
+      # Strictly independent Final-Day Forward Holdout (NO warm_start from full-data fit)
+      tr_f <- df_sub[!df_sub$is_last, ]; te_f <- df_sub[df_sub$is_last, ]
+      ff <- fit_gtvlm_unified(tr_f$time_rel, tr_f$cells, t_origin = 0, K_fixed = K_fixed,
+                              error_scale = "log", scale_factor = 1e6, n_starts = n_starts_full,
+                              warm_start = NULL, iter_max = 800L, seed = seed + 200L)
+      cc <- ff$coefficients
+      pr_f <- gtvlm_gauss(te_f$time_rel, cc["K"], cc["y0"], cc["A"], cc["t0"], cc["sigma"])
+    } else {
+      f_full <- fit_competitor_unified(df_sub$time_rel, df_sub$cells, model = m, t_origin = 0,
+                                       K_fixed = K_fixed, error_scale = "log", scale_factor = 1e6,
+                                       n_starts = n_starts_full, iter_max = 800L, seed = seed)
+      sq_loro <- unlist(lapply(seq_along(reps), function(ri) {
+        tr <- df_sub[df_sub$replicate != reps[ri], ]; te <- df_sub[df_sub$replicate == reps[ri], ]
+        fr <- fit_competitor_unified(tr$time_rel, tr$cells, model = m, t_origin = 0,
+                                     K_fixed = K_fixed, error_scale = "log", scale_factor = 1e6,
+                                     n_starts = n_starts_cv, warm_start = NULL, iter_max = 800L,
+                                     seed = seed + 100L + ri)
+        (te$cells - fr$pred_fn(te$time_rel))^2
+      }))
+      tr_f <- df_sub[!df_sub$is_last, ]; te_f <- df_sub[df_sub$is_last, ]
+      ff <- fit_competitor_unified(tr_f$time_rel, tr_f$cells, model = m, t_origin = 0,
+                                   K_fixed = K_fixed, error_scale = "log", scale_factor = 1e6,
+                                   n_starts = n_starts_full, warm_start = NULL, iter_max = 800L,
+                                   seed = seed + 200L)
+      pr_f <- ff$pred_fn(te_f$time_rel)
+    }
+
+    list(
+      fit = f_full,
+      row = data.frame(
+        Treatment = unique(df_sub$treatment)[1], Model = m, q = f_full$n_params,
+        RMSE_cells = f_full$metrics_raw$RMSE, R2_cells = f_full$metrics_raw$R2,
+        AIC_log = f_full$metrics_est$AIC, BIC_log = f_full$metrics_est$BIC,
+        AICc_log = f_full$metrics_est$AICc,
+        LORO_CV_RMSE = sqrt(mean(sq_loro)),
+        FinalDay_RMSE = sqrt(mean((te_f$cells - pr_f)^2)),
+        Bound_Hit = any(f_full$bound_hit)
+      )
+    )
+  })
+  names(res) <- models
+  list(table = do.call(rbind, lapply(res, `[[`, "row")), fits = lapply(res, `[[`, "fit"))
+}
+
+#' Bootstrap uncertainty for KCL-22: supports i.i.d. parametric residual bootstrap
+#' and replicate-level wild cluster bootstrap (preserving within-replicate correlation)
+bootstrap_kcl22 <- function(fit_obj, replicate_ids, t_grid, B = B_BOOT_KCL22,
+                            method = c("parametric", "cluster_wild"),
+                            n_starts = 8L, seed = 2026) {
+  method <- match.arg(method)
+  n <- length(fit_obj$response)
+  log_res <- log(fit_obj$response) - log(fit_obj$fitted)
+  sd_eps  <- sqrt(sum(log_res^2) / (n - fit_obj$n_params))
+  reps    <- unique(replicate_ids)
+  scale_df <- sqrt(n / (n - fit_obj$n_params))
+
+  one_boot <- function(b) {
+    set.seed(seed + b)
+    if (method == "parametric") {
+      y_sim <- fit_obj$fitted * exp(rnorm(n, 0, sd_eps))
+    } else {
+      # Replicate-level Gaussian wild bootstrap (same multiplier w_g for entire replicate)
+      w_rep <- setNames(rnorm(length(reps), 0, 1), reps)
+      w_obs <- unname(w_rep[as.character(replicate_ids)])
+      y_sim <- fit_obj$fitted * exp(scale_df * w_obs * log_res)
+    }
+    fb <- tryCatch(
+      fit_gtvlm_unified(fit_obj$time_rel, y_sim, t_origin = 0, K_fixed = fit_obj$K_fixed,
+                        error_scale = "log", scale_factor = 1e6, n_starts = n_starts,
+                        warm_start = fit_obj$par_internal, iter_max = 500L, seed = seed + b),
+      error = function(e) NULL
+    )
+    if (is.null(fb)) return(NULL)
+    cc <- fb$coefficients
+    pr <- fb$properties
+    list(
+      par = c(
+        y0 = unname(cc["y0"]), A = unname(cc["A"]), t0 = unname(cc["t0"]),
+        sigma = unname(cc["sigma"]), K_eff = unname(pr$K_eff),
+        rho = unname(pr$saturation_ratio), t_inflection = unname(pr$t_inflection),
+        rel_inflection = unname(pr$rel_inflection_height),
+        t_dt_min = unname(pr$t_doubling_min)
+      ),
+      hit = unname(fb$bound_hit),
+      y   = gtvlm_gauss(t_grid, cc["K"], cc["y0"], cc["A"], cc["t0"], cc["sigma"]),
+      r   = gtvlm_rate(t_grid, cc["A"], cc["t0"], cc["sigma"])
+    )
+  }
+
+  n_cores <- max(1L, min(detectCores() - 1L, B))
+  cl <- makeCluster(n_cores)
+  on.exit(stopCluster(cl), add = TRUE)
+  clusterExport(cl, varlist = CORE_EXPORTS, envir = .GlobalEnv)
+  clusterExport(cl, varlist = c("fit_obj", "replicate_ids", "t_grid", "method",
+                                "n", "log_res", "sd_eps", "reps", "scale_df",
+                                "n_starts", "seed"), envir = environment())
+  boot_list <- parLapply(cl, seq_len(B), one_boot)
+  stopCluster(cl); on.exit(NULL)
+
+  ok <- !vapply(boot_list, is.null, logical(1))
+  boot_p   <- do.call(rbind, lapply(boot_list[ok], `[[`, "par"))
+  boot_hit <- do.call(rbind, lapply(boot_list[ok], `[[`, "hit"))
+  colnames(boot_hit) <- names(fit_obj$bound_hit)
+  boot_y   <- do.call(rbind, lapply(boot_list[ok], `[[`, "y"))
+  boot_r   <- do.call(rbind, lapply(boot_list[ok], `[[`, "r"))
+
+  cc0 <- fit_obj$coefficients
+  list(
+    method          = method,
+    n_valid         = nrow(boot_p),
+    bound_hit_pct   = round(colMeans(boot_hit) * 100, 1),
+    ci_params       = t(apply(boot_p, 2, quantile, probs = c(0.025, 0.5, 0.975), na.rm = TRUE)),
+    traj_df = data.frame(
+      time  = t_grid,
+      fit   = gtvlm_gauss(t_grid, cc0["K"], cc0["y0"], cc0["A"], cc0["t0"], cc0["sigma"]),
+      lower = apply(boot_y, 2, quantile, probs = 0.025, na.rm = TRUE),
+      upper = apply(boot_y, 2, quantile, probs = 0.975, na.rm = TRUE)
+    ),
+    rate_df = data.frame(
+      time  = t_grid,
+      rate  = gtvlm_rate(t_grid, cc0["A"], cc0["t0"], cc0["sigma"]),
+      lower = apply(boot_r, 2, quantile, probs = 0.025, na.rm = TRUE),
+      upper = apply(boot_r, 2, quantile, probs = 0.975, na.rm = TRUE)
+    )
+  )
+}
+
+
+# ##############################################################################
+# PART 3: REAL DATA APPLICATION 2 - MICROBIAL PLATE-READER CURVES (SECTION 4.2)
+# Reference: Sprouffske & Wagner (2016), BMC Bioinformatics 17:172 (growthcurver)
+# ##############################################################################
+
+#' Strictly leakage-free evaluation of one microbial well (consistent settings)
+evaluate_one_well <- function(w, gd, k_folds = 5L, n_starts_full = 40L,
+                              n_starts_cv = 20L, iter_max = 1000L,
+                              models = get_model_list(), seed = 42) {
+  time <- gd$time
+  t0_global <- time[1]
+  y <- pmax(gd[[w]] - min(gd[[w]]) + 1e-4, 1e-4)
+  n <- length(time)
+  set.seed(seed)
+  fold_id  <- sample(rep(seq_len(k_folds), length.out = n))
+  n_tr_fwd <- floor(n * 0.8)
+
+  rows <- lapply(models, function(m) {
+    if (m == "gtvlm_gauss") {
+      f_full <- fit_gtvlm_unified(time, y, t_origin = t0_global, n_starts = n_starts_full,
+                                  iter_max = iter_max, seed = seed)
+      # Strictly independent 5-fold CV (NO warm_start from full-data fit)
+      fold_mse <- vapply(seq_len(k_folds), function(k) {
+        idx_te <- which(fold_id == k); idx_tr <- setdiff(seq_len(n), idx_te)
+        fk <- fit_gtvlm_unified(time[idx_tr], y[idx_tr], t_origin = t0_global,
+                                n_starts = n_starts_cv, warm_start = NULL,
+                                iter_max = iter_max, seed = seed + 100L + k)
+        cc <- fk$coefficients
+        pr <- gtvlm_gauss(time[idx_te] - t0_global, cc["K"], cc["y0"], cc["A"], cc["t0"], cc["sigma"])
+        mean((y[idx_te] - pr)^2)
+      }, numeric(1))
+      # Strictly independent 80%/20% Forward Holdout (NO warm_start from full-data fit)
+      f_fwd <- fit_gtvlm_unified(time[1:n_tr_fwd], y[1:n_tr_fwd], t_origin = t0_global,
+                                 n_starts = n_starts_full, warm_start = NULL,
+                                 iter_max = iter_max, seed = seed + 200L)
+      cc <- f_fwd$coefficients
+      pr_f <- gtvlm_gauss(time[(n_tr_fwd + 1):n] - t0_global, cc["K"], cc["y0"], cc["A"], cc["t0"], cc["sigma"])
+      met <- f_full$metrics_raw
+    } else {
+      f_full <- fit_competitor_unified(time, y, model = m, t_origin = t0_global,
+                                       n_starts = n_starts_full, iter_max = iter_max, seed = seed)
+      fold_mse <- vapply(seq_len(k_folds), function(k) {
+        idx_te <- which(fold_id == k); idx_tr <- setdiff(seq_len(n), idx_te)
+        fk <- fit_competitor_unified(time[idx_tr], y[idx_tr], model = m, t_origin = t0_global,
+                                     n_starts = n_starts_cv, warm_start = NULL,
+                                     iter_max = iter_max, seed = seed + 100L + k)
+        mean((y[idx_te] - fk$pred_fn(time[idx_te] - t0_global))^2)
+      }, numeric(1))
+      f_fwd <- fit_competitor_unified(time[1:n_tr_fwd], y[1:n_tr_fwd], model = m, t_origin = t0_global,
+                                      n_starts = n_starts_full, warm_start = NULL,
+                                      iter_max = iter_max, seed = seed + 200L)
+      pr_f <- f_fwd$pred_fn(time[(n_tr_fwd + 1):n] - t0_global)
+      met <- f_full$metrics_raw
+    }
+    data.frame(
+      Series = w, Model = m,
+      RMSE = met$RMSE, R2 = met$R2, AIC = met$AIC, BIC = met$BIC, AICc = met$AICc,
+      CV_MSE = mean(fold_mse),
+      Forward_RMSE = sqrt(mean((y[(n_tr_fwd + 1):n] - pr_f)^2)),
+      Bound_Hit = any(f_full$bound_hit)
+    )
+  })
+  do.call(rbind, rows)
+}
+
+#' Parallelized parametric residual bootstrap for Well A1 (populates ALL Table 8 rows)
+bootstrap_wellA1 <- function(fit_obj, B = B_BOOT_WELLA1, n_starts = 15L, seed = 2026) {
+  t_rel <- fit_obj$time_rel; y_hat <- fit_obj$fitted; n <- length(y_hat)
+  sigma_eps <- sqrt(fit_obj$sse_raw / (n - fit_obj$n_params))
+
+  one_boot <- function(b) {
+    set.seed(seed + b)
+    # Strictly uncensored Gaussian residual draw for identity-scale NLS
+    y_star <- y_hat + rnorm(n, 0, sigma_eps)
+    fb <- tryCatch(
+      fit_gtvlm_unified(fit_obj$time, y_star, t_origin = fit_obj$t_origin,
+                        n_starts = n_starts, warm_start = fit_obj$par_internal,
+                        iter_max = 600L, seed = seed + b),
+      error = function(e) NULL
+    )
+    if (is.null(fb)) return(NULL)
+    cc <- fb$coefficients
+    pr <- fb$properties
+    list(
+      par = c(
+        K = unname(cc["K"]), y0 = unname(cc["y0"]), A = unname(cc["A"]),
+        t0 = unname(cc["t0"]), sigma = unname(cc["sigma"]),
+        K_eff = unname(pr$K_eff), t_inflection = unname(pr$t_inflection),
+        saturation_ratio = unname(pr$saturation_ratio),
+        rel_inflection_height = unname(pr$rel_inflection_height),
+        peak_velocity = unname(pr$peak_velocity),
+        t_doubling_min = unname(pr$t_doubling_min),
+        auc = unname(pr$auc)
+      ),
+      hit = unname(fb$bound_hit),
+      r   = gtvlm_rate(t_rel, cc["A"], cc["t0"], cc["sigma"])
+    )
+  }
+
+  n_cores <- max(1L, min(detectCores() - 1L, B))
+  cl <- makeCluster(n_cores)
+  on.exit(stopCluster(cl), add = TRUE)
+  clusterExport(cl, varlist = CORE_EXPORTS, envir = .GlobalEnv)
+  clusterExport(cl, varlist = c("fit_obj", "t_rel", "y_hat", "n",
+                                "sigma_eps", "n_starts", "seed"), envir = environment())
+  boot_list <- parLapply(cl, seq_len(B), one_boot)
+  stopCluster(cl); on.exit(NULL)
+
+  ok <- !vapply(boot_list, is.null, logical(1))
+  boot_pars <- do.call(rbind, lapply(boot_list[ok], `[[`, "par"))
+  boot_hit  <- do.call(rbind, lapply(boot_list[ok], `[[`, "hit"))
+  colnames(boot_hit) <- names(fit_obj$bound_hit)
+  boot_r    <- do.call(rbind, lapply(boot_list[ok], `[[`, "r"))
+
+  cc0 <- fit_obj$coefficients
+  list(
+    n_valid       = nrow(boot_pars),
+    bound_hit_pct = round(colMeans(boot_hit) * 100, 1),
+    ci_params     = t(apply(boot_pars, 2, quantile, probs = c(0.025, 0.5, 0.975), na.rm = TRUE)),
+    ci_r = data.frame(
+      time  = fit_obj$time,
+      rate  = gtvlm_rate(t_rel, cc0["A"], cc0["t0"], cc0["sigma"]),
+      lower = apply(boot_r, 2, quantile, probs = 0.025, na.rm = TRUE),
+      upper = apply(boot_r, 2, quantile, probs = 0.975, na.rm = TRUE)
+    )
+  )
+}
+
+#' Safe parallel runner for multi-well microbial benchmark (fixes top-level on.exit)
+run_microbial_plate_benchmark <- function(gd, wells_to_test, n_starts_full = 40L,
+                                          n_starts_cv = 20L, iter_max = 1000L,
+                                          models = get_model_list(), seed = 42) {
+  n_cores <- max(1L, min(detectCores() - 1L, length(wells_to_test)))
+  cl <- makeCluster(n_cores)
+  on.exit(stopCluster(cl), add = TRUE)
+  clusterExport(cl, varlist = c(CORE_EXPORTS, "evaluate_one_well"), envir = .GlobalEnv)
+  clusterExport(cl, varlist = c("gd", "n_starts_full", "n_starts_cv",
+                                "iter_max", "models", "seed"), envir = environment())
+
+  t0_wall <- proc.time()
+  batch_df <- do.call(rbind, parLapply(
+    cl, wells_to_test, evaluate_one_well, gd = gd,
+    n_starts_full = n_starts_full, n_starts_cv = n_starts_cv,
+    iter_max = iter_max, models = models, seed = seed
+  ))
+  stopCluster(cl); on.exit(NULL)
+  cat(sprintf("\nCompleted %d wells on %d cores in %.1f s.\n",
+              length(wells_to_test), n_cores, (proc.time() - t0_wall)[3]))
+
+  mean_metrics <- aggregate(cbind(RMSE, R2, AIC, BIC, CV_MSE, Forward_RMSE) ~ Model,
+                            data = batch_df, FUN = mean)
+  win_table <- rbind(
+    RMSE         = count_wins_tie_aware(batch_df, "Series", "RMSE", models),
+    AIC          = count_wins_tie_aware(batch_df, "Series", "AIC", models),
+    BIC          = count_wins_tie_aware(batch_df, "Series", "BIC", models),
+    CV_MSE       = count_wins_tie_aware(batch_df, "Series", "CV_MSE", models),
+    Forward_RMSE = count_wins_tie_aware(batch_df, "Series", "Forward_RMSE", models)
+  )
+  list(raw = batch_df, means = mean_metrics, wins = win_table)
+}
+
+
+# ##############################################################################
+# PART 4: BMB-COMPLIANT PUBLICATION FIGURE GENERATORS (Fig1.eps - Fig4.eps)
+# Rules: No titles inside artwork; Helvetica sans-serif; (a)/(b) panel tags;
+#        color + linetype/shape accessibility; opaque fills for clean EPS.
+# ##############################################################################
+
+bmb_theme <- function(base_size = 11) {
+  theme_bw(base_size = base_size, base_family = EPS_FONT_FAMILY) +
+    theme(
+      panel.grid.minor = element_blank(),
+      strip.background = element_rect(fill = "#F0F0F0", color = "black", linewidth = 0.4),
+      strip.text       = element_text(face = "bold", size = base_size),
+      axis.title       = element_text(size = base_size),
+      axis.text        = element_text(size = base_size - 1, color = "black"),
+      legend.title     = element_blank(),
+      legend.text      = element_text(size = base_size - 1)
+    )
+}
+
+export_bmb_kcl22_figures <- function(df_kcl22, traj_list, rate_list) {
+  gen1_map <- c("IM160, gen 1" = "(a) IM160, gen 1", "IM240, gen 1" = "(b) IM240, gen 1")
+  gen1_keys <- names(gen1_map)
+
+  traj_df <- do.call(rbind, traj_list[gen1_keys])
+  traj_df$panel <- factor(gen1_map[traj_df$treatment], levels = unname(gen1_map))
+
+  obs_df <- df_kcl22[df_kcl22$treatment %in% gen1_keys, ]
+  obs_df$panel <- factor(gen1_map[obs_df$treatment], levels = unname(gen1_map))
+
+  rate_df <- do.call(rbind, rate_list[gen1_keys])
+  rate_df$panel <- factor(gen1_map[rate_df$treatment], levels = unname(gen1_map))
+
+  # Fig1.eps: KCL-22 viable cell trajectories (no embedded title)
+  p_fig1 <- ggplot() +
+    geom_ribbon(data = traj_df,
+                aes(x = time, ymin = lower / 1e6, ymax = upper / 1e6), fill = "#D6E4F0") +
+    geom_line(data = traj_df,
+              aes(x = time, y = fit / 1e6), color = "#1F4E79", linewidth = 0.95) +
+    geom_point(data = obs_df,
+               aes(x = time_rel, y = cells / 1e6), color = "black", shape = 16, size = 1.8) +
+    facet_wrap(~ panel, scales = "free_y") +
+    bmb_theme(11) +
+    labs(x = "Time (days)", y = expression("Viable Cells (" * 10^6 * " cells/mL)"))
+
+  # Fig2.eps: Inferred Gaussian rate r(t) (corrected units: day^{-1}, no embedded title)
+  p_fig2 <- ggplot(rate_df, aes(x = time, y = rate)) +
+    geom_ribbon(aes(ymin = lower, ymax = upper), fill = "#F5D0CE") +
+    geom_line(color = "#922B21", linewidth = 0.95) +
+    facet_wrap(~ panel, scales = "free_y") +
+    bmb_theme(11) +
+    labs(x = "Time (days)",
+         y = expression("Intrinsic Growth Rate " * italic(r)(italic(t)) * " (" * day^{-1} * ")"))
+
+  ggsave("Fig1.eps", plot = p_fig1, device = "eps", width = 6.85, height = 3.2,
+         family = EPS_FONT_FAMILY)
+  ggsave("Fig2.eps", plot = p_fig2, device = "eps", width = 6.85, height = 3.2,
+         family = EPS_FONT_FAMILY)
+  cat("Exported BMB-compliant Fig1.eps and Fig2.eps\n")
+}
+
+export_bmb_wellA1_figures <- function(time_A1, resp_A1, fits_A1, boot_A1,
+                                      models = get_model_list()) {
+  best_A1   <- fits_A1$gtvlm_gauss
+  t0_A1     <- unname(best_A1$coefficients["t0"]) + best_A1$t_origin
+  t_star_A1 <- unname(best_A1$properties$t_inflection) + best_A1$t_origin
+
+  # --- Fig3.eps: Two-panel comparison: (a) Fitted curves + (b) Residuals over time ---
+  df_obs <- data.frame(time = time_A1, response = resp_A1)
+  df_curves <- do.call(rbind, lapply(models, function(m) {
+    data.frame(
+      time = time_A1,
+      fitted = fits_A1[[m]]$fitted,
+      Model = factor(unname(MODEL_LABELS[m]), levels = unname(MODEL_LABELS[models]))
+    )
+  }))
+
+  # Top models for Panel (b) residual visibility (avoids Gompertz/Weibull y-scale dominance)
+  res_models <- intersect(c("gtvlm_gauss", "ltvlms", "richards", "logistic"), models)
+  df_res <- do.call(rbind, lapply(res_models, function(m) {
+    data.frame(
+      time = time_A1,
+      residual = resp_A1 - fits_A1[[m]]$fitted,
+      Model = factor(unname(MODEL_LABELS[m]), levels = unname(MODEL_LABELS[res_models]))
+    )
+  }))
+
+  # Colorblind-safe Okabe-Ito palette + distinct linetypes for monochrome legibility
+  pal_all <- c(
+    "Gaussian GTVLM"   = "#000000",
+    "Standard Logistic" = "#0072B2",
+    "Gompertz"         = "#D55E00",
+    "Richards"         = "#009E73",
+    "LTVLMS"           = "#CC79A7",
+    "Weibull"          = "#E69F00",
+    "Piecewise-Linear" = "#56B4E9"
+  )
+  lty_all <- c(
+    "Gaussian GTVLM"   = "solid",
+    "Standard Logistic" = "dashed",
+    "Gompertz"         = "dotdash",
+    "Richards"         = "dotted",
+    "LTVLMS"           = "longdash",
+    "Weibull"          = "twodash",
+    "Piecewise-Linear" = "42"
+  )
+
+  p3a <- ggplot() +
+    geom_point(data = df_obs, aes(x = time, y = response),
+               color = "#777777", shape = 16, size = 1.2) +
+    geom_line(data = df_curves, aes(x = time, y = fitted, color = Model, linetype = Model),
+              linewidth = 0.85) +
+    scale_color_manual(values = pal_all[unname(MODEL_LABELS[models])]) +
+    scale_linetype_manual(values = lty_all[unname(MODEL_LABELS[models])]) +
+    bmb_theme(10) +
+    theme(legend.position = "bottom", legend.key.width = unit(1.3, "cm")) +
+    annotate("text", x = 0.2, y = max(resp_A1) * 0.98, label = "(a)",
+             fontface = "bold", hjust = 0, vjust = 1, size = 3.8, family = EPS_FONT_FAMILY) +
+    labs(x = "Time (h)", y = expression("Optical Density (" * OD[600] * ")"))
+
+  p3b <- ggplot(df_res, aes(x = time, y = residual, color = Model, linetype = Model)) +
+    geom_hline(yintercept = 0, color = "#444444", linewidth = 0.4) +
+    geom_line(linewidth = 0.8) +
+    scale_color_manual(values = pal_all[unname(MODEL_LABELS[res_models])]) +
+    scale_linetype_manual(values = lty_all[unname(MODEL_LABELS[res_models])]) +
+    bmb_theme(10) +
+    theme(legend.position = "bottom", legend.key.width = unit(1.3, "cm")) +
+    annotate("text", x = 0.2, y = max(df_res$residual) * 0.95, label = "(b)",
+             fontface = "bold", hjust = 0, vjust = 1, size = 3.8, family = EPS_FONT_FAMILY) +
+    labs(x = "Time (h)", y = expression("Residual (" * OD[600] * ")"))
+
+  # Export Fig3.eps as stacked two-panel figure using base grid viewports (zero extra pkgs)
+  postscript("Fig3.eps", width = 6.85, height = 6.4, horizontal = FALSE,
+             onefile = FALSE, paper = "special", family = EPS_FONT_FAMILY)
+  grid.newpage()
+  pushViewport(viewport(layout = grid.layout(2, 1, heights = unit(c(1.12, 1.0), "null"))))
+  print(p3a, vp = viewport(layout.pos.row = 1, layout.pos.col = 1))
+  print(p3b, vp = viewport(layout.pos.row = 2, layout.pos.col = 1))
+  dev.off()
+
+  if (is.null(boot_A1)) {
+    cat("Exported BMB-compliant Fig3.eps (skipped Fig4.eps since boot_A1 = NULL)\n")
+    return(invisible(NULL))
+  }
+
+  # --- Fig4.eps: Well A1 inferred Gaussian rate r(t) (no embedded title) ---
+  p_fig4 <- ggplot(boot_A1$ci_r, aes(x = time, y = rate)) +
+    geom_ribbon(aes(ymin = lower, ymax = upper), fill = "#CFE2F3") +
+    geom_line(color = "#1F4E79", linewidth = 1.05) +
+    geom_vline(xintercept = t0_A1, linetype = "dashed", color = "#B22222", linewidth = 0.8) +
+    geom_vline(xintercept = t_star_A1, linetype = "dotted", color = "#1E7A1E", linewidth = 0.95) +
+    annotate("text", x = t0_A1 - 0.35, y = max(boot_A1$ci_r$upper) * 0.95,
+             label = expression(hat(italic(t))[0]), hjust = 1, color = "#B22222",
+             size = 4.0, family = EPS_FONT_FAMILY) +
+    annotate("text", x = t_star_A1 + 0.35, y = max(boot_A1$ci_r$upper) * 0.86,
+             label = expression(hat(italic(t))^"*"), hjust = 0, color = "#1E7A1E",
+             size = 4.0, family = EPS_FONT_FAMILY) +
+    bmb_theme(11) +
+    labs(x = "Time (h)", y = expression("Intrinsic Growth Rate " * italic(r)(italic(t)) * " (" * h^{-1} * ")"))
+
+  ggsave("Fig4.eps", plot = p_fig4, device = "eps", width = 6.85, height = 3.8,
+         family = EPS_FONT_FAMILY)
+  cat("Exported BMB-compliant Fig3.eps and Fig4.eps\n")
+}
+
+
+# ##############################################################################
+# EXECUTION BLOCKS
+# ##############################################################################
+
+t_grid_sim <- seq(0, 30, length.out = 61)
+par_scen1  <- c(K = 100, y0 = 2, A = 0.65, t0 = 10, sigma = 4.0)
+par_scen2  <- c(K = 100, y0 = 5, A = 0.40, t0 = 8,  sigma = 3.5)
+par_dgp4   <- c(K = 100, y0 = 2, A = 0.45, t0 = 8,  kappa = 2.0)
+
+if (RUN_PART_1A_RECOVERY) {
+  cat("\n==================== PART 1A: PARAMETER RECOVERY (TABLE 2) ====================\n")
+  mc_res1 <- run_mc_recovery(par_scen1, t_grid_sim, noise_sd = 1.5, N_MC = N_MC_RECOVERY)
+  mc_res2 <- run_mc_recovery(par_scen2, t_grid_sim, noise_sd = 1.0, N_MC = N_MC_RECOVERY)
+  cat("\n--- Table 2: Scenario 1 (High Saturation, rho = 0.930) ---\n"); print(mc_res1$summary, row.names = FALSE)
+  cat("\n--- Table 2: Scenario 2 (Sub-Capacity Saturation, rho = 0.628) ---\n"); print(mc_res2$summary, row.names = FALSE)
+}
+
+if (RUN_PART_1B_COMP) {
+  cat("\n==================== PART 1B: SCENARIO 1 COMPARISON (TABLE 3) =================\n")
+  comp_sim <- run_model_comparison_sim(par_scen1, t_grid_sim, noise_sd = 1.5, N_MC = N_MC_COMP)
+  cat("\n--- Table 3 Means ---\n"); print(comp_sim$means, row.names = FALSE)
+  cat("\n--- Table 3 MCSEs ---\n"); print(comp_sim$mcse, row.names = FALSE)
+  cat("\n--- Table 3 Wins ---\n");  print(comp_sim$wins)
+}
+
+if (RUN_PART_1C_NEUTRAL) {
+  cat("\n==================== PART 1C: MODEL-NEUTRAL DGP 4 (TABLE 4) ===================\n")
+  R_inf_4 <- par_dgp4["A"] * par_dgp4["t0"] *
+    exp(par_dgp4["kappa"] + lgamma(par_dgp4["kappa"] + 1) - (par_dgp4["kappa"] + 1) * log(par_dgp4["kappa"]))
+  K_eff_4 <- par_dgp4["K"] * plogis(log(par_dgp4["y0"] / (par_dgp4["K"] - par_dgp4["y0"])) + R_inf_4)
+  cat(sprintf("DGP 4 theoretical R_inf = %.4f | K_eff = %.4f (rho = %.3f)\n",
+              R_inf_4, K_eff_4, K_eff_4 / par_dgp4["K"]))
+
+  dgp4_res <- run_model_neutral_sim(par_dgp4, t_grid_sim, noise_sd = 1.5, N_MC = N_MC_NEUTRAL)
+  cat("\n--- Table 4 Means ---\n"); print(dgp4_res$means, row.names = FALSE)
+  cat("\n--- Table 4 MCSEs ---\n"); print(dgp4_res$mcse, row.names = FALSE)
+  cat("\n--- Table 4 Wins ---\n");  print(dgp4_res$wins)
+}
+
+if (RUN_PART_2_KCL22) {
+  cat("\n==================== PART 2: KCL-22 LEUKEMIA CELLS (TABLES 5-6) ===============\n")
+  df_kcl22     <- load_kcl22_official()
+  groups_order <- c("IM160, gen 1", "IM240, gen 1", "IM160, gen 2", "IM240, gen 2")
+  traj_list <- list(); rate_list <- list()
+
+  for (grp in groups_order) {
+    sub_df <- df_kcl22[df_kcl22$treatment == grp, ]
+    cat(sprintf("\n--- %s (n = %d) ---\n", grp, nrow(sub_df)))
+    res_g <- analyze_kcl22_group(sub_df, K_fixed = 3e6, n_starts_full = 35L,
+                                 n_starts_cv = 25L, seed = 42)
+    print(res_g$table, row.names = FALSE)
+
+    gf <- res_g$fits$gtvlm_gauss
+    cat("Point Estimates:\n"); print(round(gf$coefficients, 4))
+    cat(sprintf("K_eff = %.0f (rho = %.3f) | t* = %.2f d | y(t*)/K = %.3f | min DT = %.2f d\n",
+                gf$properties$K_eff, gf$properties$saturation_ratio,
+                gf$properties$t_inflection, gf$properties$rel_inflection_height,
+                gf$properties$t_doubling_min))
+
+    t_eval <- seq(0, max(sub_df$time_rel), length.out = 101)
+    bt_param <- bootstrap_kcl22(gf, sub_df$replicate, t_grid = t_eval,
+                                B = B_BOOT_KCL22, method = "parametric")
+    bt_clust <- bootstrap_kcl22(gf, sub_df$replicate, t_grid = t_eval,
+                                B = B_BOOT_KCL22, method = "cluster_wild")
+
+    cat("95% Parametric Residual Bootstrap CIs:\n"); print(round(bt_param$ci_params, 4))
+    cat("Parametric Bootstrap Bound-Hit (%):\n");    print(bt_param$bound_hit_pct)
+    cat("95% Replicate-Level Wild Cluster Bootstrap CIs:\n"); print(round(bt_clust$ci_params, 4))
+
+    bt_param$traj_df$treatment <- grp; bt_param$rate_df$treatment <- grp
+    traj_list[[grp]] <- bt_param$traj_df; rate_list[[grp]] <- bt_param$rate_df
+  }
+  export_bmb_kcl22_figures(df_kcl22, traj_list, rate_list)
+}
+
+if (RUN_PART_3_MICROBIAL && requireNamespace("growthcurver", quietly = TRUE)) {
+  cat("\n==================== PART 3: MICROBIAL PLATE-READER (TABLES 7-10) =============\n")
+  data("growthdata", package = "growthcurver")
+  models_used <- get_model_list()
+
+  # --- 3A. Detailed Case Study: Well A1 (unified n_starts = 40, iter_max = 1000) ---
+  time_A1 <- growthdata$time
+  resp_A1 <- pmax(growthdata$A1 - min(growthdata$A1) + 1e-4, 1e-4)
+
+  fits_A1 <- setNames(lapply(models_used, function(m) {
+    if (m == "gtvlm_gauss") {
+      fit_gtvlm_unified(time_A1, resp_A1, t_origin = time_A1[1],
+                        n_starts = 40L, iter_max = 1000L, seed = 42)
+    } else {
+      fit_competitor_unified(time_A1, resp_A1, model = m, t_origin = time_A1[1],
+                             n_starts = 40L, iter_max = 1000L, seed = 42)
+    }
+  }), models_used)
+
+  best_A1 <- fits_A1$gtvlm_gauss
+  emp_auc <- sum(diff(time_A1) * (head(resp_A1, -1) + tail(resp_A1, -1)) / 2)
+  cat("\n--- Well A1 G-GTVLM Parameters & Properties (Table 8) ---\n")
+  print(round(best_A1$coefficients, 4))
+  print(round(unlist(best_A1$properties), 4))
+  cat(sprintf("Parametric AUC: %.4f | Empirical AUC: %.4f\n", best_A1$properties$auc, emp_auc))
+
+  boot_A1 <- bootstrap_wellA1(best_A1, B = B_BOOT_WELLA1, n_starts = 15L, seed = 2026)
+  cat("\n--- Well A1 Complete 95% Parametric Bootstrap CIs (Table 8) ---\n")
+  print(round(boot_A1$ci_params, 4))
+  cat("Well A1 Bootstrap Bound-Hit (%):\n"); print(boot_A1$bound_hit_pct)
+
+  export_bmb_wellA1_figures(time_A1, resp_A1, fits_A1, boot_A1, models = models_used)
+
+  # --- 3B. Multi-Well Parallel Plate Benchmark (Tables 7, 9, 10) ---
+  all_plate_wells <- grep("^[A-H]([1-9]|1[0-2])$", colnames(growthdata), value = TRUE)
+  wells_to_test <- if (WELLS_MODE == "all96") all_plate_wells else paste0("A", 1:12)
+
+  plate_res <- run_microbial_plate_benchmark(
+    gd = growthdata, wells_to_test = wells_to_test,
+    n_starts_full = 40L, n_starts_cv = 20L, iter_max = 1000L,
+    models = models_used, seed = 42
+  )
+
+  cat("\n--- Table 7 (Well A1 Full Comparison, Leakage-Free) ---\n")
+  print(subset(plate_res$raw, Series == "A1"), row.names = FALSE)
+  cat(sprintf("\n--- Table 9 (Mean Metrics Across %d Wells) ---\n", length(wells_to_test)))
+  print(plate_res$means, row.names = FALSE)
+  cat(sprintf("\n--- Table 10 (Tie-Aware Win Counts Across %d Wells) ---\n", length(wells_to_test)))
+  print(plate_res$wins)
+}
+
+
+if (RUN_PART_3_WEIBULL_PATCH && requireNamespace("growthcurver", quietly = TRUE)) {
+  cat("\n==================== FAST PATCH: SCALE-INVARIANT WEIBULL ON PART 3 ====================\n")
+  data("growthdata", package = "growthcurver")
+  all_plate_wells <- grep("^[A-H]([1-9]|1[0-2])$", colnames(growthdata), value = TRUE)
+  wells_to_test   <- if (WELLS_MODE == "all96") all_plate_wells else paste0("A", 1:12)
+
+  # 1. Run ONLY Weibull across the selected wells (parallel, ~10-15 s)
+  weib_res <- run_microbial_plate_benchmark(
+    gd = growthdata, wells_to_test = wells_to_test,
+    n_starts_full = 40L, n_starts_cv = 20L, iter_max = 1000L,
+    models = "weibull", seed = 42
+  )
+
+  cat("\n--- Updated Weibull Row for Table 7 (Well A1) ---\n")
+  print(subset(weib_res$raw, Series == "A1"), row.names = FALSE)
+
+  cat(sprintf("\n--- Updated Weibull Row for Table 9 (Mean Across %d Wells) ---\n", length(wells_to_test)))
+  print(weib_res$means, row.names = FALSE)
+
+  cat(sprintf("\n--- Per-Well Weibull Metrics (%d Wells) ---\n", length(wells_to_test)))
+  print(weib_res$raw, row.names = FALSE)
+
+  # If plate_res from an earlier Part 3 run is in the workspace, splice and reprint Tables 7, 9, 10
+  if (exists("plate_res") && is.list(plate_res) && !is.null(plate_res$raw)) {
+    models_used <- get_model_list()
+    raw_updated <- rbind(subset(plate_res$raw, Model != "weibull"), weib_res$raw)
+    plate_res$raw   <- raw_updated
+    plate_res$means <- aggregate(cbind(RMSE, R2, AIC, BIC, CV_MSE, Forward_RMSE) ~ Model,
+                                 data = raw_updated, FUN = mean)
+    plate_res$wins  <- rbind(
+      RMSE         = count_wins_tie_aware(raw_updated, "Series", "RMSE", models_used),
+      AIC          = count_wins_tie_aware(raw_updated, "Series", "AIC", models_used),
+      BIC          = count_wins_tie_aware(raw_updated, "Series", "BIC", models_used),
+      CV_MSE       = count_wins_tie_aware(raw_updated, "Series", "CV_MSE", models_used),
+      Forward_RMSE = count_wins_tie_aware(raw_updated, "Series", "Forward_RMSE", models_used)
+    )
+    cat("\n--- Spliced Table 9 (All Models, Updated Weibull) ---\n")
+    print(plate_res$means, row.names = FALSE)
+    cat("\n--- Spliced Table 10 (Tie-Aware Win Counts, Updated Weibull) ---\n")
+    print(plate_res$wins)
+  }
+
+  # 2. Regenerate Fig3.eps cleanly with updated Weibull curve (~5 s, no bootstrap needed)
+  time_A1 <- growthdata$time
+  resp_A1 <- pmax(growthdata$A1 - min(growthdata$A1) + 1e-4, 1e-4)
+  models_used <- get_model_list()
+  fits_A1 <- setNames(lapply(models_used, function(m) {
+    if (m == "gtvlm_gauss") {
+      fit_gtvlm_unified(time_A1, resp_A1, t_origin = time_A1[1],
+                        n_starts = 40L, iter_max = 1000L, seed = 42)
+    } else {
+      fit_competitor_unified(time_A1, resp_A1, model = m, t_origin = time_A1[1],
+                             n_starts = 40L, iter_max = 1000L, seed = 42)
+    }
+  }), models_used)
+  export_bmb_wellA1_figures(time_A1, resp_A1, fits_A1, boot_A1 = NULL, models = models_used)
+}
+
+cat("\n==================== SESSION INFO (REPRODUCIBILITY) ====================\n")
+print(sessionInfo())
